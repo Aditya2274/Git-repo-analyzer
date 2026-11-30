@@ -9,6 +9,7 @@ class application::release (
   Optional[String[1]] $version                = undef,
   Optional[String[1]] $expected_sha256        = undef,
   Boolean             $require_release        = false,
+  Enum['systemd', 'docker'] $deployment_mode  = 'systemd',
   String[1]           $base_dir               = '/opt/git-repo-analyzer',
   String[1]           $cache_dir              = '/var/cache/git-repo-analyzer',
   String[1]           $staging_dir            = '/var/cache/git-repo-analyzer/staging',
@@ -197,7 +198,7 @@ class application::release (
     }
 
     exec { 'app_activate_release':
-      command   => "${python_bin} ${release_manager_path} activate --version '${version}' --expected-sha256 '${expected_sha256}' --releases-dir '${releases_dir}' --current-link '${current_active_link}' --backend-link '${backend_active_link}' --frontend-link '${frontend_active_link}' --state-file '${state_file}'${frontend_chown_flags}",
+      command   => "${python_bin} ${release_manager_path} activate --version '${version}' --expected-sha256 '${expected_sha256}' --releases-dir '${releases_dir}' --current-link '${current_active_link}' --backend-link '${backend_active_link}' --frontend-link '${frontend_active_link}' --state-file '${state_file}' --deployment-mode '${deployment_mode}'${frontend_chown_flags}",
       unless    => "${python_bin} ${release_manager_path} is-active --version '${version}' --expected-sha256 '${expected_sha256}' --releases-dir '${releases_dir}' --current-link '${current_active_link}' --backend-link '${backend_active_link}' --frontend-link '${frontend_active_link}'",
       path      => ['/usr/bin', '/bin', '/usr/sbin', '/sbin'],
       logoutput => on_failure,

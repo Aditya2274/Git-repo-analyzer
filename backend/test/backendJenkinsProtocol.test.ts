@@ -1199,12 +1199,20 @@ test('Phase 7.3 [Security & Contract Parity]: Enforces no shell interpolation, z
       __dirname.split(path.sep).includes('dist-test') ? '../../..' : '../..',
     );
     const jenkinsfile = await fsPromises.readFile(path.join(repoRoot, 'Jenkinsfile'), 'utf8');
-    assert.ok(jenkinsfile.includes("name: 'REPO_URL'"));
-    assert.ok(jenkinsfile.includes('github.com'));
-    assert.ok(jenkinsfile.includes('"$REPO_URL"'));
-    assert.ok(jenkinsfile.includes('--user "$(id -u):$(id -g)"'));
-    assert.ok(jenkinsfile.includes('--memory=768m'));
-    assert.ok(jenkinsfile.includes("archiveArtifacts artifacts: 'target-repo/reports/**/*'"));
+    // Root Jenkinsfile may be the app CI/CD pipeline; analyzer pipeline contract is preserved in Jenkinsfile.analyzer.
+    const analyzerJenkinsfilePath = path.join(repoRoot, 'Jenkinsfile.analyzer');
+    const analyzerJenkinsfile = await fsPromises
+      .readFile(analyzerJenkinsfilePath, 'utf8')
+      .catch(() => jenkinsfile);
+
+    assert.ok(analyzerJenkinsfile.includes("name: 'REPO_URL'"));
+    assert.ok(analyzerJenkinsfile.includes('github.com'));
+    assert.ok(analyzerJenkinsfile.includes('"$REPO_URL"'));
+    assert.ok(analyzerJenkinsfile.includes('--user "$(id -u):$(id -g)"'));
+    assert.ok(analyzerJenkinsfile.includes('--memory=768m'));
+    assert.ok(analyzerJenkinsfile.includes("archiveArtifacts artifacts: 'target-repo/reports/**/*'"));
+    assert.equal(analyzerJenkinsfile.includes('/var/run/docker.sock'), false);
+    assert.equal(analyzerJenkinsfile.includes('GROQ_API_KEY'), false);
     assert.equal(jenkinsfile.includes('/var/run/docker.sock'), false);
     assert.equal(jenkinsfile.includes('GROQ_API_KEY'), false);
 

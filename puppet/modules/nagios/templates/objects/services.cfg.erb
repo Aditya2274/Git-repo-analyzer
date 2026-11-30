@@ -103,3 +103,34 @@ define service {
     service_description             NGINX Web Server Port 80
     check_command                   check_http_port!80
 }
+
+# Application checks required by AGENTS.md section 10 (backend health endpoint, frontend response).
+define service {
+    use                             generic-service
+    host_name                       app-server
+    service_description             Backend API Health via NGINX
+    check_command                   check_http_content!80!/api/health!"status":"UP"
+}
+
+define service {
+    use                             generic-service
+    host_name                       app-server
+    service_description             Backend systemd Service Health Port 3000
+    check_command                   check_http_content!3000!/api/health!"status":"UP"
+}
+
+define service {
+    use                             generic-service
+    host_name                       app-server
+    service_description             Frontend Release Page
+    check_command                   check_http_content!80!/!app-release-id
+}
+
+# ADR 005 swap limits on the 1 GB swapfile: WARNING above ~5% (~50 MB) used,
+# CRITICAL above ~20% (~200 MB) used. Swap growth is the memory-pressure signal on t3.micro.
+define service {
+    use                             generic-service
+    host_name                       app-server
+    service_description             Swap Usage (Memory Pressure)
+    check_command                   check_local_swap!95%!80%
+}

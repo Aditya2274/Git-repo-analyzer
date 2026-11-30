@@ -12,6 +12,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# ADR 013: app-server site.pp catalogs need the live release-pin fact (fails closed without it).
+source "${SCRIPT_DIR}/lib/release_pin_env.sh"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 PUPPET_DIR="${PROJECT_ROOT}/puppet"
 
@@ -135,6 +137,14 @@ assert 'check_local_disk' in content, 'app-server must have local disk check'
 assert 'check_local_load' in content, 'app-server must have local load check'
 assert 'check_local_procs' in content, 'app-server must have local procs check'
 assert 'check_http_port' in content, 'app-server must have NGINX web check'
+assert 'check_http_content!80!/api/health!\"status\":\"UP\"' in content, 'app-server must check backend API health through NGINX'
+assert 'check_http_content!3000!/api/health!\"status\":\"UP\"' in content, 'app-server must check the systemd backend directly'
+assert 'check_http_content!80!/!app-release-id' in content, 'app-server must check the frontend release page'
+assert 'check_local_swap!95%!80%' in content, 'app-server must monitor swap (ADR 005 memory-pressure limits)'
+with open('${PUPPET_DIR}/modules/nagios/templates/objects/commands.cfg.erb') as f:
+    cmds = f.read()
+assert \"-u '\$ARG2\$' -s '\$ARG3\$'\" in cmds, 'check_http_content must single-quote URI and match string for /bin/sh'
+assert 'check_swap -w \$ARG1\$ -c \$ARG2\$' in cmds, 'check_local_swap command must exist'
 "
 echo "PASS (node-specific services accurately mapped to remote NRPE and local checks)"
 PASSED_COUNT=$((PASSED_COUNT + 1))

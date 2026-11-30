@@ -30,6 +30,7 @@ class application (
   Integer[1, 30]                        $health_attempts            = 5,
   Integer[1, 10]                        $health_delay               = 1,
   Enum['127.0.0.1']                     $health_host                = '127.0.0.1',
+  Enum['systemd', 'docker']             $deployment_mode            = 'systemd',
   String[1]                             $base_dir                   = '/opt/git-repo-analyzer',
   Optional[String[1]]                   $maintenance_flag_file      = undef,
   String[1]                             $cache_dir                  = '/var/cache/git-repo-analyzer',
@@ -62,6 +63,7 @@ class application (
   Enum['production', 'development', 'test'] $node_env               = 'production',
   Enum['127.0.0.1', '::1', 'localhost'] $backend_host               = '127.0.0.1',
   Integer[1, 65535]                     $backend_port               = 3000,
+  Optional[Integer[1, 65535]]           $backend_upstream_port      = undef,
   Integer[1, 65535]                     $listen_port                = 80,
   Optional[Integer[1, 65535]]           $nginx_verify_port          = 8081,
   String                                $cors_origin                = '',
@@ -86,9 +88,17 @@ class application (
     default => $maintenance_flag_file,
   }
   $effective_manage_maintenance = ($release_active and $verify_health and $manage_maintenance)
+  $effective_backend_upstream_port = $backend_upstream_port ? {
+    undef   => $backend_port,
+    default => $backend_upstream_port,
+  }
 
   if $effective_manage_maintenance and $nginx_verify_port == undef {
     fail('Class application requires nginx_verify_port when both verify_health and manage_maintenance are enabled')
+  }
+
+  if $effective_backend_upstream_port == 8080 {
+    fail("Class application backend_upstream_port (${effective_backend_upstream_port}) must not collide with Nagios loopback port 8080")
   }
 
   class { 'application::nodejs':
@@ -98,10 +108,17 @@ class application (
     node_bin        => $node_bin,
   }
 
+  class { 'application::identity':
+    manage_users  => $manage_users,
+    backend_user  => $backend_user,
+    backend_group => $backend_group,
+  }
+
   class { 'application::release':
     version               => $release_version,
     expected_sha256       => $expected_sha256,
     require_release       => $require_release,
+    deployment_mode       => $deployment_mode,
     base_dir              => $base_dir,
     cache_dir             => $cache_dir,
     staging_dir           => $staging_dir,
@@ -121,7 +138,8 @@ class application (
 
   class { 'application::backend':
     release_active             => $release_active,
-    manage_users               => $manage_users,
+    deployment_mode            => $deployment_mode,
+    manage_users               => false,
     manage_ownership           => $manage_ownership,
     manage_service             => $manage_service,
     backend_user               => $backend_user,
@@ -168,6 +186,7 @@ class application (
     listen_port           => $listen_port,
     nginx_verify_port     => $nginx_verify_port,
     backend_port          => $backend_port,
+    backend_upstream_port => $effective_backend_upstream_port,
     nginx_bin             => $nginx_bin,
     nginx_configtest_cmd  => $nginx_configtest_cmd,
     systemctl_bin         => $systemctl_bin,
@@ -175,6 +194,7 @@ class application (
   }
 
   Class['application::nodejs']
+  -> Class['application::identity']
   -> Class['application::release']
   -> Class['application::backend']
 
@@ -186,6 +206,9 @@ class application (
     $current_active_link = "${base_dir}/current"
     $backend_active_link = "${base_dir}/backend"
     $frontend_active_link = "${www_dir}/dist"
+    $mode_flag = " --deployment-mode ${deployment_mode}"
+    $docker_mode = ($deployment_mode == 'docker')
+    $systemd_sync_enabled = ($manage_service and !$docker_mode)
 
     $skip_proxy_flag = $verify_api_proxy ? {
       true    => '',
@@ -203,7 +226,7 @@ class application (
       true    => " --maintenance-flag '${effective_maintenance_flag}'",
       default => '',
     }
-    $sync_flag = $manage_service ? {
+    $sync_flag = ($systemd_sync_enabled or $docker_mode) ? {
       true    => ' --require-service-synced',
       default => '',
     }
@@ -211,21 +234,25 @@ class application (
       true    => " --chown --frontend-owner '${frontend_owner}' --frontend-group '${frontend_group}'",
       default => '',
     }
-    $revert_service_flags = $manage_service ? {
-      true    => " --restart-on-revert --systemctl-bin '${systemctl_bin}' --backend-service '${service_name}' --nginx-bin '${nginx_bin}' --nginx-service '${nginx_service}'",
-      default => '',
+    $revert_service_flags = $systemd_sync_enabled ? {
+      true    => " --restart-on-revert --systemctl-bin '${systemctl_bin}' --backend-service '${service_name}' --nginx-bin '${nginx_bin}' --nginx-service '${nginx_service}'${mode_flag}",
+      default => " --deployment-mode ${deployment_mode}",
     }
     $frontend_probe_port = $manage_maintenance ? {
       true    => $nginx_verify_port,
       default => $listen_port,
     }
-    $known_good_check = "${python_bin} ${release_manager_path} is-known-good --version '${release_version}' --expected-sha256 '${expected_sha256}' --state-file '${state_file}' --releases-dir '${releases_dir}' --current-link '${current_active_link}' --backend-link '${backend_active_link}' --frontend-link '${frontend_active_link}'${maint_flag_arg}${sync_flag} --retain-releases ${retain_releases}"
-    $promoted_check = "${python_bin} ${release_manager_path} is-promoted --version '${release_version}' --expected-sha256 '${expected_sha256}' --state-file '${state_file}' --releases-dir '${releases_dir}' --current-link '${current_active_link}' --backend-link '${backend_active_link}' --frontend-link '${frontend_active_link}'${sync_flag}"
-    $maintenance_clear_check = "${python_bin} ${release_manager_path} is-maintenance-clear --version '${release_version}' --expected-sha256 '${expected_sha256}' --state-file '${state_file}' --releases-dir '${releases_dir}' --current-link '${current_active_link}' --backend-link '${backend_active_link}' --frontend-link '${frontend_active_link}' --maintenance-flag '${effective_maintenance_flag}'${sync_flag}"
-    $pruned_check = "${python_bin} ${release_manager_path} is-pruned --version '${release_version}' --expected-sha256 '${expected_sha256}' --state-file '${state_file}' --releases-dir '${releases_dir}' --current-link '${current_active_link}' --backend-link '${backend_active_link}' --frontend-link '${frontend_active_link}'${maint_flag_arg}${sync_flag} --retain-releases ${retain_releases}"
+    $backend_health_port = $docker_mode ? {
+      true    => $effective_backend_upstream_port,
+      default => $backend_port,
+    }
+    $known_good_check = "${python_bin} ${release_manager_path} is-known-good --version '${release_version}' --expected-sha256 '${expected_sha256}' --state-file '${state_file}' --releases-dir '${releases_dir}' --current-link '${current_active_link}' --backend-link '${backend_active_link}' --frontend-link '${frontend_active_link}'${maint_flag_arg}${sync_flag}${mode_flag} --retain-releases ${retain_releases}"
+    $promoted_check = "${python_bin} ${release_manager_path} is-promoted --version '${release_version}' --expected-sha256 '${expected_sha256}' --state-file '${state_file}' --releases-dir '${releases_dir}' --current-link '${current_active_link}' --backend-link '${backend_active_link}' --frontend-link '${frontend_active_link}'${sync_flag}${mode_flag}"
+    $maintenance_clear_check = "${python_bin} ${release_manager_path} is-maintenance-clear --version '${release_version}' --expected-sha256 '${expected_sha256}' --state-file '${state_file}' --releases-dir '${releases_dir}' --current-link '${current_active_link}' --backend-link '${backend_active_link}' --frontend-link '${frontend_active_link}' --maintenance-flag '${effective_maintenance_flag}'${sync_flag}${mode_flag}"
+    $pruned_check = "${python_bin} ${release_manager_path} is-pruned --version '${release_version}' --expected-sha256 '${expected_sha256}' --state-file '${state_file}' --releases-dir '${releases_dir}' --current-link '${current_active_link}' --backend-link '${backend_active_link}' --frontend-link '${frontend_active_link}'${maint_flag_arg}${sync_flag}${mode_flag} --retain-releases ${retain_releases}"
 
-    if $manage_service {
-      $restart_sync_check = "${python_bin} ${release_manager_path} is-service-synced --version '${release_version}' --expected-sha256 '${expected_sha256}' --state-file '${state_file}' --releases-dir '${releases_dir}' --current-link '${current_active_link}' --backend-link '${backend_active_link}' --frontend-link '${frontend_active_link}'"
+    if $systemd_sync_enabled {
+      $restart_sync_check = "${python_bin} ${release_manager_path} is-service-synced --version '${release_version}' --expected-sha256 '${expected_sha256}' --state-file '${state_file}' --releases-dir '${releases_dir}' --current-link '${current_active_link}' --backend-link '${backend_active_link}' --frontend-link '${frontend_active_link}'${mode_flag}"
 
       exec { 'app_sync_backend_restart':
         command => '/bin/true',
@@ -237,7 +264,7 @@ class application (
       }
 
       exec { 'app_mark_service_synced':
-        command   => "${python_bin} ${release_manager_path} mark-service-synced --version '${release_version}' --expected-sha256 '${expected_sha256}' --state-file '${state_file}'",
+        command   => "${python_bin} ${release_manager_path} mark-service-synced --version '${release_version}' --expected-sha256 '${expected_sha256}' --state-file '${state_file}'${mode_flag}",
         unless    => $restart_sync_check,
         path      => ['/usr/bin', '/bin', '/usr/sbin', '/sbin'],
         logoutput => on_failure,
@@ -247,7 +274,7 @@ class application (
     }
 
     exec { 'app_verify_backend_health_gate':
-      command   => "${python_bin} ${release_manager_path} verify-health --mode backend --version '${release_version}' --expected-sha256 '${expected_sha256}' --state-file '${state_file}' --releases-dir '${releases_dir}' --current-link '${current_active_link}' --backend-link '${backend_active_link}' --frontend-link '${frontend_active_link}'${maint_flag_arg}${consistency_flag} --health-check-script '${health_check_path}' --python-bin '${python_bin}' --host '${health_host}' --port ${backend_port} --attempts ${health_attempts} --delay ${health_delay} --revert-on-fail${revert_service_flags}${health_chown_flags}",
+      command   => "${python_bin} ${release_manager_path} verify-health --mode backend --version '${release_version}' --expected-sha256 '${expected_sha256}' --state-file '${state_file}' --releases-dir '${releases_dir}' --current-link '${current_active_link}' --backend-link '${backend_active_link}' --frontend-link '${frontend_active_link}'${maint_flag_arg}${consistency_flag} --health-check-script '${health_check_path}' --python-bin '${python_bin}' --host '${health_host}' --port ${backend_health_port} --attempts ${health_attempts} --delay ${health_delay} --revert-on-fail${revert_service_flags}${health_chown_flags}${mode_flag}",
       unless    => $known_good_check,
       path      => ['/usr/bin', '/bin', '/usr/sbin', '/sbin'],
       logoutput => on_failure,
@@ -256,7 +283,7 @@ class application (
     }
 
     exec { 'app_verify_frontend_health_gate':
-      command   => "${python_bin} ${release_manager_path} verify-health --mode frontend --version '${release_version}' --expected-sha256 '${expected_sha256}' --state-file '${state_file}' --releases-dir '${releases_dir}' --current-link '${current_active_link}' --backend-link '${backend_active_link}' --frontend-link '${frontend_active_link}'${maint_flag_arg}${consistency_flag} --health-check-script '${health_check_path}' --python-bin '${python_bin}' --host '${health_host}' --port ${frontend_probe_port}${skip_proxy_flag} --attempts ${health_attempts} --delay ${health_delay} --revert-on-fail${revert_service_flags}${health_chown_flags}",
+      command   => "${python_bin} ${release_manager_path} verify-health --mode frontend --version '${release_version}' --expected-sha256 '${expected_sha256}' --state-file '${state_file}' --releases-dir '${releases_dir}' --current-link '${current_active_link}' --backend-link '${backend_active_link}' --frontend-link '${frontend_active_link}'${maint_flag_arg}${consistency_flag} --health-check-script '${health_check_path}' --python-bin '${python_bin}' --host '${health_host}' --port ${frontend_probe_port}${skip_proxy_flag} --attempts ${health_attempts} --delay ${health_delay} --revert-on-fail${revert_service_flags}${health_chown_flags}${mode_flag}",
       unless    => $known_good_check,
       path      => ['/usr/bin', '/bin', '/usr/sbin', '/sbin'],
       logoutput => on_failure,
@@ -267,7 +294,7 @@ class application (
     }
 
     exec { 'app_promote_release':
-      command   => "${python_bin} ${release_manager_path} promote-release --version '${release_version}' --expected-sha256 '${expected_sha256}' --state-file '${state_file}' --releases-dir '${releases_dir}' --current-link '${current_active_link}' --backend-link '${backend_active_link}' --frontend-link '${frontend_active_link}'${sync_flag}",
+      command   => "${python_bin} ${release_manager_path} promote-release --version '${release_version}' --expected-sha256 '${expected_sha256}' --state-file '${state_file}' --releases-dir '${releases_dir}' --current-link '${current_active_link}' --backend-link '${backend_active_link}' --frontend-link '${frontend_active_link}'${sync_flag}${mode_flag}",
       unless    => $promoted_check,
       path      => ['/usr/bin', '/bin', '/usr/sbin', '/sbin'],
       logoutput => on_failure,
@@ -279,7 +306,7 @@ class application (
 
     if $manage_maintenance {
       exec { 'app_exit_maintenance':
-        command   => "${python_bin} ${release_manager_path} exit-maintenance --version '${release_version}' --expected-sha256 '${expected_sha256}' --state-file '${state_file}' --releases-dir '${releases_dir}' --current-link '${current_active_link}' --backend-link '${backend_active_link}' --frontend-link '${frontend_active_link}' --maintenance-flag '${effective_maintenance_flag}' --health-check-script '${health_check_path}' --python-bin '${python_bin}' --host '${health_host}' --backend-port ${backend_port} --verify-port ${nginx_verify_port} --listen-port ${listen_port}${skip_proxy_flag}${exit_consistency_flag}${sync_flag} --attempts ${health_attempts} --delay ${health_delay}",
+        command   => "${python_bin} ${release_manager_path} exit-maintenance --version '${release_version}' --expected-sha256 '${expected_sha256}' --state-file '${state_file}' --releases-dir '${releases_dir}' --current-link '${current_active_link}' --backend-link '${backend_active_link}' --frontend-link '${frontend_active_link}' --maintenance-flag '${effective_maintenance_flag}' --health-check-script '${health_check_path}' --python-bin '${python_bin}' --host '${health_host}' --backend-port ${effective_backend_upstream_port} --verify-port ${nginx_verify_port} --listen-port ${listen_port}${skip_proxy_flag}${exit_consistency_flag}${sync_flag}${mode_flag} --attempts ${health_attempts} --delay ${health_delay}",
         unless    => $maintenance_clear_check,
         path      => ['/usr/bin', '/bin', '/usr/sbin', '/sbin'],
         logoutput => on_failure,
@@ -297,14 +324,14 @@ class application (
     }
 
     exec { 'app_prune_releases':
-      command   => "${python_bin} ${release_manager_path} prune-releases --version '${release_version}' --expected-sha256 '${expected_sha256}' --state-file '${state_file}' --releases-dir '${releases_dir}' --current-link '${current_active_link}' --backend-link '${backend_active_link}' --frontend-link '${frontend_active_link}'${maint_flag_arg}${sync_flag} --retain-releases ${retain_releases}",
+      command   => "${python_bin} ${release_manager_path} prune-releases --version '${release_version}' --expected-sha256 '${expected_sha256}' --state-file '${state_file}' --releases-dir '${releases_dir}' --current-link '${current_active_link}' --backend-link '${backend_active_link}' --frontend-link '${frontend_active_link}'${maint_flag_arg}${sync_flag}${mode_flag} --retain-releases ${retain_releases}",
       unless    => $pruned_check,
       path      => ['/usr/bin', '/bin', '/usr/sbin', '/sbin'],
       logoutput => on_failure,
       require   => $prune_requires,
     }
 
-    if $manage_service {
+    if $manage_service and !$docker_mode {
       exec { 'app_verify_backend_health_refresh':
         command     => "${python_bin} ${health_check_path} backend --host '${health_host}' --port ${backend_port}${consistency_flag} --attempts ${health_attempts} --delay ${health_delay}",
         refreshonly => true,

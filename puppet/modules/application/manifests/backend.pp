@@ -7,6 +7,7 @@
 # ==============================================================================
 class application::backend (
   Boolean                               $release_active              = false,
+  Enum['systemd', 'docker']             $deployment_mode             = 'systemd',
   Boolean                               $manage_users                = true,
   Boolean                               $manage_ownership            = true,
   Boolean                               $manage_service              = true,
@@ -212,54 +213,104 @@ class application::backend (
         path    => ['/usr/bin', '/bin', '/usr/sbin', '/sbin'],
       }
 
-      $backend_subscribes = defined(Exec['app_activate_release']) ? {
-        true    => [
-          File[$env_file],
-          File[$systemd_unit_path],
-          Exec['app_activate_release'],
-        ],
-        default => [
-          File[$env_file],
-          File[$systemd_unit_path],
-        ],
-      }
-
-      if $service_provider == 'systemd' {
-        service { $service_name:
-          ensure     => running,
-          enable     => true,
-          provider   => 'systemd',
-          hasstatus  => true,
-          hasrestart => true,
-          require    => [
-            File[$data_dir],
-            File[$env_file],
-            File[$systemd_unit_path],
-            Exec['app_systemd_daemon_reload'],
-            Exec['app_verify_backend_entrypoint'],
-          ],
-          subscribe  => $backend_subscribes,
+      if $deployment_mode == 'docker' {
+        # Docker mode: Docker backend is the active upstream on backend_upstream_port (3001).
+        # Systemd backend remains a Puppet-managed fallback on port 3000 and must stay available.
+        # Do not subscribe systemd to app_activate_release in Docker mode: Docker promotion/sync
+        # is controlled externally by Jenkins and release_manager dockerSynced gates. Avoiding
+        # activate-triggered restarts prevents systemd lifecycle from interfering with Docker deploys.
+        if $service_provider == 'systemd' {
+          service { $service_name:
+            ensure     => running,
+            enable     => true,
+            provider   => 'systemd',
+            hasstatus  => true,
+            hasrestart => true,
+            require    => [
+              File[$data_dir],
+              File[$env_file],
+              File[$systemd_unit_path],
+              Exec['app_systemd_daemon_reload'],
+              Exec['app_verify_backend_entrypoint'],
+            ],
+            subscribe  => [
+              File[$env_file],
+              File[$systemd_unit_path],
+            ],
+          }
+        } else {
+          service { $service_name:
+            ensure    => running,
+            provider  => 'base',
+            status    => "${systemctl_bin} is-active '${service_name}'",
+            start     => "${systemctl_bin} start '${service_name}'",
+            stop      => "${systemctl_bin} stop '${service_name}'",
+            restart   => "${systemctl_bin} restart '${service_name}'",
+            require   => [
+              File[$data_dir],
+              File[$env_file],
+              File[$systemd_unit_path],
+              Exec['app_systemd_daemon_reload'],
+              Exec['app_verify_backend_entrypoint'],
+            ],
+            subscribe => [
+              File[$env_file],
+              File[$systemd_unit_path],
+            ],
+          }
         }
+
+        Exec['app_systemd_daemon_reload'] ~> Service[$service_name]
       } else {
-        service { $service_name:
-          ensure    => running,
-          provider  => 'base',
-          status    => "${systemctl_bin} is-active '${service_name}'",
-          start     => "${systemctl_bin} start '${service_name}'",
-          stop      => "${systemctl_bin} stop '${service_name}'",
-          restart   => "${systemctl_bin} restart '${service_name}'",
-          require   => [
-            File[$data_dir],
+        $backend_subscribes = defined(Exec['app_activate_release']) ? {
+          true    => [
             File[$env_file],
             File[$systemd_unit_path],
-            Exec['app_systemd_daemon_reload'],
-            Exec['app_verify_backend_entrypoint'],
+            Exec['app_activate_release'],
           ],
-          subscribe => $backend_subscribes,
+          default => [
+            File[$env_file],
+            File[$systemd_unit_path],
+          ],
         }
-      }
 
-      Exec['app_systemd_daemon_reload'] ~> Service[$service_name]
+        if $service_provider == 'systemd' {
+          service { $service_name:
+            ensure     => running,
+            enable     => true,
+            provider   => 'systemd',
+            hasstatus  => true,
+            hasrestart => true,
+            require    => [
+              File[$data_dir],
+              File[$env_file],
+              File[$systemd_unit_path],
+              Exec['app_systemd_daemon_reload'],
+              Exec['app_verify_backend_entrypoint'],
+            ],
+            subscribe  => $backend_subscribes,
+          }
+        } else {
+          service { $service_name:
+            ensure    => running,
+            provider  => 'base',
+            status    => "${systemctl_bin} is-active '${service_name}'",
+            start     => "${systemctl_bin} start '${service_name}'",
+            stop      => "${systemctl_bin} stop '${service_name}'",
+            restart   => "${systemctl_bin} restart '${service_name}'",
+            require   => [
+              File[$data_dir],
+              File[$env_file],
+              File[$systemd_unit_path],
+              Exec['app_systemd_daemon_reload'],
+              Exec['app_verify_backend_entrypoint'],
+            ],
+            subscribe => $backend_subscribes,
+          }
+        }
+
+        Exec['app_systemd_daemon_reload'] ~> Service[$service_name]
+      }
     } else {
       if $service_provider == 'systemd' {
         service { $service_name:

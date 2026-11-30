@@ -42,7 +42,7 @@ class application::nodejs (
     }
 
     exec { 'app_nodesource_gpg_key':
-      command => "/bin/sh -c 'set -eu; tmp=\$(mktemp); trap \"rm -f \\\"\\\$tmp\\\"\" EXIT; /usr/bin/curl -fsSL \"${gpg_key_url}\" | /usr/bin/gpg --dearmor -o \"\$tmp\" && /usr/bin/install -m 0644 \"\$tmp\" \"${keyring_file}\"'",
+      command => "/bin/sh -c 'set -eu; tmp=\$(mktemp); trap \"rm -f \\\"\\\$tmp\\\"\" EXIT; /usr/bin/curl -fsSL \"${gpg_key_url}\" | /usr/bin/gpg --batch --yes --dearmor -o \"\$tmp\" && /usr/bin/install -m 0644 \"\$tmp\" \"${keyring_file}\"'",
       creates => $keyring_file,
       path    => ['/usr/bin', '/bin', '/usr/sbin', '/sbin'],
       require => [
@@ -93,6 +93,8 @@ class application::nodejs (
     }
 
     package { 'nodejs':
+      # 'present' (not 'latest'): no unplanned Node upgrades/restarts during periodic agent runs.
+      # A pre-existing non-24 nodejs is still rejected by app_verify_node_major_24 (fail-closed).
       ensure  => present,
       require => [
         File[$apt_source_file],

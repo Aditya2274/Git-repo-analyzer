@@ -288,3 +288,26 @@ This Architecture Decision Record (ADR) logs all approved architectural, infrast
      - The agent service must **never** be enabled or started merely because a CSR was signed.
 - **Implementation Status:** Phase 1 implemented in Checkpoint 4.4 (`ansible/roles/puppet_agent/defaults/main.yml`, `service.yml`, `handlers/main.yml`). Phase 2 implemented in Checkpoint 4.5 (`ansible/roles/puppet_server/tasks/signing.yml`, `ansible/roles/puppet_agent/tasks/handover.yml`, `ansible/playbooks/enroll-puppet-agents.yml`, and `ansible/tests/test_puppet_enrollment.sh`).
 - **Consequences:** Eliminates background polling races and guarantees that the initial catalog application is completely observable, deterministic, and verified by Ansible before continuous daemon polling is activated.
+
+---
+
+## ADR 013: Jenkins Release Pin via Facter External Fact & systemd Deployment Runtime (C3–C6)
+
+- **Date:** 2026-11-30
+- **Status:** Approved for local implementation (Boundary A); live use pending Boundary B authorization.
+- **Context:** Puppet activates the release named by Hiera (`application::release_version`, `application::expected_sha256`) and renders the backend CORS origin from `application::cors_origin`. Jenkins (cicd-server) has no network path or credential to the Puppet Server, so continuous deployment could not select a release without a manual Hiera edit, and the app-server public origin changes with every Terraform apply (ADR 011), so it cannot be committed to Git without breaking the hardcoded-IP audits. A Docker backend on app-server was proposed (C3) but conflicts with AGENTS.md §2/§6/§7 and ADR 005 (t3.micro 1 GB; an estimated +150–250 MB for dockerd/containerd and a second Node process would breach the `MemAvailable >= 300 MB` threshold during Puppet runs).
+- **Decision:**
+  1. **Runtime:** app-server runs only the Puppet-managed systemd backend (`application::deployment_mode: 'systemd'`, NGINX `/api/` → `127.0.0.1:3000`). Docker stays on cicd-server for build/test/packaging and the backend image smoke test. The C3 docker-mode code is retained but disabled; enabling Docker on app-server requires a separate approved ADR.
+  2. **Release pin (single authoritative mechanism):** Jenkins exclusively owns `/etc/puppetlabs/facter/facts.d/gra_release.yaml`, written by `scripts/deploy_release.sh pin` on every deployment **and** rollback (double-quoted values, root:root 0644, atomic replace, read-back verified). It always contains exactly three keys, consumed by `hieradata/nodes/app-server.yaml`:
+
+     | Fact | Hiera key | Source |
+     | :--- | :--- | :--- |
+     | `gra_release_version` | `application::release_version` | Jenkins `RELEASE_ID` (`b<build>-<sha12>`) or the captured previous known-good release |
+     | `gra_release_sha256` | `application::expected_sha256` | SHA-256 of the staged release archive |
+     | `gra_public_origin` | `application::cors_origin` | **Required** Jenkins parameter `PUBLIC_ORIGIN` |
+
+     `PUBLIC_ORIGIN` is validated before anything is written (one `http(s)://host[:port]`, port 1–65535, no path/query/fragment/credentials/wildcard) and is never carried over from a previous pin. Rollback re-pins the captured `currentKnownGood` release with the current origin and converges through the identical verified path.
+  3. **Verification:** Jenkins never trusts exit codes alone; after convergence it proves the served identity (release state, maintenance flag, NGINX upstream, systemd backend, loopback and cross-host frontend/API `releaseId` parity).
+  4. **Operator duty:** after any Terraform apply that changes the app-server public IP, update the Jenkins parameter `PUBLIC_ORIGIN` and run a deployment so `gra_public_origin` (and CORS) is refreshed. Before the first convergence with this Hiera data, the fact file must exist with all three keys (pin the currently deployed release).
+- **Validated locally:** next-run fact collection; Hiera resolution of all three keys; missing/invalid release facts and missing/empty/invalid origins fail at catalog compilation with zero state, symlink, maintenance or `backend.env` change; checksum mismatch/tampering refused; rollback after promotion and after a failed health gate restores the previous known-good release with `release_manager.py` unchanged (`puppet/tests/test_release_pin_fact.sh`, `cicd/tests/test_deploy_release.sh`).
+- **Consequences / trade-offs:** The expected SHA-256 now originates from the same Jenkins channel that stages the archive, so Jenkins (already root-equivalent on app-server through the `ubuntu` sudo account) is the release authority; the sidecar/archive checksum still protects against corruption and tampering in transit. Any missing key fails catalog compilation (fail-closed). A stale `PUBLIC_ORIGIN` after an IP change breaks browser POSTs (CORS 403) until the operator updates it, hence the documented operator duty. Jenkins-requested runs use `--no-usecacheonfailure`; periodic agent runs may fall back to the cached catalog (last good state). The strict Phase 5A/5B hardcoded-IP audits remain unchanged.

@@ -969,11 +969,14 @@ def activate_release(args: argparse.Namespace) -> int:
         f_own,
     )
 
+    mode = _deployment_mode(args)
     state = _load_state(args.state_file)
     state["pendingActivation"] = {
         "releaseId": version,
         "archiveSha256": expected_sha256,
+        "backendRuntime": mode,
         "serviceSynced": False,
+        "dockerSynced": False,
         "activatedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
     _write_state_atomic(args.state_file, state)
@@ -988,6 +991,7 @@ def activate_release(args: argparse.Namespace) -> int:
 def is_service_synced(args: argparse.Namespace) -> int:
     version = validate_version(args.version)
     expected_sha256 = validate_sha256(args.expected_sha256)
+    mode = _deployment_mode(args)
     current_link = _resolve_current_link(args)
     if not _active_pair_matches(args.releases_dir, version, current_link, args.backend_link, args.frontend_link):
         return 1
@@ -998,6 +1002,8 @@ def is_service_synced(args: argparse.Namespace) -> int:
         and pending.get("releaseId") == version
         and pending.get("archiveSha256") == expected_sha256
     ):
+        if mode == "docker":
+            return 0 if pending.get("dockerSynced") is True else 1
         return 0 if pending.get("serviceSynced") is True else 1
     current = state.get("currentKnownGood")
     if (
@@ -1005,6 +1011,9 @@ def is_service_synced(args: argparse.Namespace) -> int:
         and current.get("releaseId") == version
         and current.get("archiveSha256") == expected_sha256
     ):
+        # Known-good release: for docker mode, require docker runtime marker; for systemd, existing behavior.
+        if mode == "docker":
+            return 0 if current.get("backendRuntime") == "docker" else 1
         return 0
     return 1
 
@@ -1012,6 +1021,7 @@ def is_service_synced(args: argparse.Namespace) -> int:
 def mark_service_synced(args: argparse.Namespace) -> int:
     version = validate_version(args.version)
     expected_sha256 = validate_sha256(args.expected_sha256)
+    mode = _deployment_mode(args)
     state = _load_state(args.state_file)
     pending = state.get("pendingActivation")
     if not isinstance(pending, dict) or pending.get("releaseId") != version or pending.get("archiveSha256") != expected_sha256:
@@ -1019,8 +1029,16 @@ def mark_service_synced(args: argparse.Namespace) -> int:
             "releaseId": version,
             "archiveSha256": expected_sha256,
         }
-    pending["serviceSynced"] = True
-    pending["syncedAt"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    pending["backendRuntime"] = mode
+    if mode == "docker":
+        pending["dockerSynced"] = True
+        pending["dockerSyncedAt"] = now_iso
+        # Explicitly do not mark systemd service synced for Docker deployments.
+        pending.setdefault("serviceSynced", False)
+    else:
+        pending["serviceSynced"] = True
+        pending["syncedAt"] = now_iso
     state["pendingActivation"] = pending
     _write_state_atomic(args.state_file, state)
     return 0
@@ -1035,6 +1053,13 @@ def _resolve_maintenance_flag(args: argparse.Namespace) -> str:
 
 def _is_maintenance_active(flag_path: str) -> bool:
     return os.path.lexists(flag_path)
+
+
+def _deployment_mode(args: argparse.Namespace) -> str:
+    mode = getattr(args, "deployment_mode", "systemd")
+    if mode not in ("systemd", "docker"):
+        raise ReleaseError(f"Unsupported deployment mode '{mode}'")
+    return mode
 
 
 def _maintenance_pending_in_state(state: dict[str, Any]) -> bool:
@@ -1156,7 +1181,8 @@ def _revert_to_known_good(args: argparse.Namespace, failed_version: str) -> str 
     }
     _write_state_atomic(args.state_file, state)
 
-    if args.restart_on_revert:
+    mode = _deployment_mode(args)
+    if args.restart_on_revert and mode != "docker":
         restart_proc = subprocess.run(
             [args.systemctl_bin, "restart", args.backend_service],
             capture_output=True,
@@ -1193,6 +1219,12 @@ def _revert_to_known_good(args: argparse.Namespace, failed_version: str) -> str 
                 f"WARNING: Revert NGINX configtest failed (rc={nginx_test.returncode}): {detail}",
                 file=sys.stderr,
             )
+        _write_state_atomic(args.state_file, state)
+    elif args.restart_on_revert and mode == "docker":
+        # Docker mode: never restart systemd backend during revert; preserve fallback.
+        state["pendingActivation"]["serviceSynced"] = False
+        state["pendingActivation"]["dockerSynced"] = False
+        state["pendingActivation"]["backendRuntime"] = "docker"
         _write_state_atomic(args.state_file, state)
 
     return known_id
@@ -1351,6 +1383,7 @@ def promote_release(args: argparse.Namespace) -> int:
             f"Active release pointer '{current_link}' / symlinks do not resolve consistently to '{version}'"
         )
 
+    mode = _deployment_mode(args)
     state = _load_state(args.state_file)
     if getattr(args, "require_service_synced", False) and is_service_synced(args) != 0:
         raise ReleaseError(f"Cannot promote release '{version}' before backend service restart is synced")
@@ -1371,17 +1404,25 @@ def promote_release(args: argparse.Namespace) -> int:
     new_state["currentKnownGood"] = {
         "releaseId": version,
         "archiveSha256": expected_sha256,
+        "backendRuntime": mode,
         "promotedAt": now_iso,
     }
     new_state["previousKnownGood"] = previous
-    new_state["pendingActivation"] = {
+    pending = {
         "releaseId": version,
         "archiveSha256": expected_sha256,
-        "serviceSynced": True,
+        "backendRuntime": mode,
         "promotedAt": now_iso,
     }
+    if mode == "docker":
+        pending["serviceSynced"] = False
+        pending["dockerSynced"] = True
+    else:
+        pending["serviceSynced"] = True
+        pending["dockerSynced"] = False
+    new_state["pendingActivation"] = pending
     _write_state_atomic(args.state_file, new_state)
-    print(f"Promoted release {version} as currentKnownGood (previous={previous.get('releaseId') if isinstance(previous, dict) else None})")
+    print(f"Promoted release {version} as currentKnownGood (previous={previous.get('releaseId') if isinstance(previous, dict) else None}, mode={mode})")
     return 0
 
 
@@ -1607,6 +1648,7 @@ def promote_and_prune(args: argparse.Namespace) -> int:
             f"Active release pointer '{current_link}' / symlinks do not resolve consistently to '{version}'"
         )
 
+    mode = _deployment_mode(args)
     state = _load_state(args.state_file)
     old_current = state.get("currentKnownGood")
     previous = state.get("previousKnownGood")
@@ -1621,19 +1663,27 @@ def promote_and_prune(args: argparse.Namespace) -> int:
         previous = None
 
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    pending = {
+        "releaseId": version,
+        "archiveSha256": expected_sha256,
+        "backendRuntime": mode,
+        "promotedAt": now_iso,
+    }
+    if mode == "docker":
+        pending["serviceSynced"] = False
+        pending["dockerSynced"] = True
+    else:
+        pending["serviceSynced"] = True
+        pending["dockerSynced"] = False
     new_state: dict[str, Any] = {
         "currentKnownGood": {
             "releaseId": version,
             "archiveSha256": expected_sha256,
+            "backendRuntime": mode,
             "promotedAt": now_iso,
         },
         "previousKnownGood": previous,
-        "pendingActivation": {
-            "releaseId": version,
-            "archiveSha256": expected_sha256,
-            "serviceSynced": True,
-            "promotedAt": now_iso,
-        },
+        "pendingActivation": pending,
     }
 
     protected = _protected_release_ids(
@@ -1695,6 +1745,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_act.add_argument("--frontend-owner", default="root")
     p_act.add_argument("--frontend-group", default="www-data")
     p_act.add_argument("--chown", action="store_true")
+    p_act.add_argument("--deployment-mode", choices=("systemd", "docker"), default="systemd")
 
     p_iss = sub.add_parser("is-service-synced", help="Check whether backend service restart caught up with active release")
     p_iss.add_argument("--version", required=True)
@@ -1704,11 +1755,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_iss.add_argument("--current-link", default=None)
     p_iss.add_argument("--backend-link", required=True)
     p_iss.add_argument("--frontend-link", required=True)
+    p_iss.add_argument("--deployment-mode", choices=("systemd", "docker"), default="systemd")
 
     p_mss = sub.add_parser("mark-service-synced", help="Record that backend service restarted cleanly on active release")
     p_mss.add_argument("--version", required=True)
     p_mss.add_argument("--expected-sha256", required=True)
     p_mss.add_argument("--state-file", required=True)
+    p_mss.add_argument("--deployment-mode", choices=("systemd", "docker"), default="systemd")
 
     p_vh = sub.add_parser("verify-health", help="Run loopback health probe and revert to known-good release on failure")
     p_vh.add_argument("--mode", choices=("backend", "frontend"), required=True)
@@ -1737,6 +1790,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vh.add_argument("--backend-service", default="git-repo-analyzer-backend")
     p_vh.add_argument("--nginx-bin", default="/usr/sbin/nginx")
     p_vh.add_argument("--nginx-service", default="nginx")
+    p_vh.add_argument("--deployment-mode", choices=("systemd", "docker"), default="systemd")
 
     p_imr = sub.add_parser("is-maintenance-ready", help="Check whether maintenance is active or target release already clean")
     p_imr.add_argument("--version", required=True)
@@ -1766,6 +1820,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_iprom.add_argument("--backend-link", required=True)
     p_iprom.add_argument("--frontend-link", required=True)
     p_iprom.add_argument("--require-service-synced", action="store_true")
+    p_iprom.add_argument("--deployment-mode", choices=("systemd", "docker"), default="systemd")
 
     p_prom1 = sub.add_parser("promote-release", help="Persist currentKnownGood and previousKnownGood atomically before exiting maintenance")
     p_prom1.add_argument("--version", required=True)
@@ -1776,6 +1831,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prom1.add_argument("--backend-link", required=True)
     p_prom1.add_argument("--frontend-link", required=True)
     p_prom1.add_argument("--require-service-synced", action="store_true")
+    p_prom1.add_argument("--deployment-mode", choices=("systemd", "docker"), default="systemd")
 
     p_imc = sub.add_parser("is-maintenance-clear", help="Check whether maintenance gate is cleared and release promoted")
     p_imc.add_argument("--version", required=True)
@@ -1787,6 +1843,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_imc.add_argument("--frontend-link", required=True)
     p_imc.add_argument("--maintenance-flag", default=None)
     p_imc.add_argument("--require-service-synced", action="store_true")
+    p_imc.add_argument("--deployment-mode", choices=("systemd", "docker"), default="systemd")
 
     p_xm = sub.add_parser("exit-maintenance", help="Verify health & release consistency, remove maintenance flag, and confirm public traffic")
     p_xm.add_argument("--version", required=True)
@@ -1808,6 +1865,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_xm.add_argument("--skip-api-proxy", action="store_true")
     p_xm.add_argument("--verify-consistency", action="store_true")
     p_xm.add_argument("--require-service-synced", action="store_true")
+    p_xm.add_argument("--deployment-mode", choices=("systemd", "docker"), default="systemd")
 
     p_iprn = sub.add_parser("is-pruned", help="Check if release retention pruning has completed outside maintenance")
     p_iprn.add_argument("--version", required=True)
@@ -1820,6 +1878,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_iprn.add_argument("--maintenance-flag", default=None)
     p_iprn.add_argument("--retain-releases", type=int, default=3)
     p_iprn.add_argument("--require-service-synced", action="store_true")
+    p_iprn.add_argument("--deployment-mode", choices=("systemd", "docker"), default="systemd")
 
     p_prn = sub.add_parser("prune-releases", help="Prune excess old releases after promotion and maintenance exit")
     p_prn.add_argument("--version", required=True)
@@ -1832,6 +1891,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prn.add_argument("--maintenance-flag", default=None)
     p_prn.add_argument("--retain-releases", type=int, default=3)
     p_prn.add_argument("--require-service-synced", action="store_true")
+    p_prn.add_argument("--deployment-mode", choices=("systemd", "docker"), default="systemd")
 
     p_good = sub.add_parser("is-known-good", help="Check if active release matches known-good state, clean maintenance, and retention")
     p_good.add_argument("--version", required=True)
@@ -1844,6 +1904,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_good.add_argument("--maintenance-flag", default=None)
     p_good.add_argument("--retain-releases", type=int, default=3)
     p_good.add_argument("--require-service-synced", action="store_true")
+    p_good.add_argument("--deployment-mode", choices=("systemd", "docker"), default="systemd")
 
     p_prom = sub.add_parser("promote-and-prune", help="Record active release known-good and prune excess older releases")
     p_prom.add_argument("--version", required=True)
@@ -1855,6 +1916,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prom.add_argument("--frontend-link", required=True)
     p_prom.add_argument("--maintenance-flag", default=None)
     p_prom.add_argument("--retain-releases", type=int, default=3)
+    p_prom.add_argument("--deployment-mode", choices=("systemd", "docker"), default="systemd")
 
     return parser
 

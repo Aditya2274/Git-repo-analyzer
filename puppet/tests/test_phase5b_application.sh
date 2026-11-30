@@ -12,6 +12,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# ADR 013: app-server site.pp catalogs need the live release-pin fact (fails closed without it).
+source "${SCRIPT_DIR}/lib/release_pin_env.sh"
 PUPPET_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 PROJECT_ROOT="$(cd "${PUPPET_DIR}/.." && pwd)"
 
@@ -107,8 +109,32 @@ python3 - << 'EOF'
 import os, shutil, stat, subprocess, tempfile
 
 puppet_dir = os.environ['PUPPET_DIR']
-real_node24 = shutil.which('node')
-assert real_node24, 'node binary expected in PATH'
+def _find_node24():
+    cand = shutil.which('node')
+    if cand:
+        try:
+            v = subprocess.check_output([cand, '-v'], text=True).strip()
+            if v.startswith('v24.'):
+                return cand
+        except Exception:
+            pass
+    nvm_dir = os.environ.get('NVM_DIR', os.path.join(os.path.expanduser('~'), '.nvm'))
+    versions_dir = os.path.join(nvm_dir, 'versions', 'node')
+    if os.path.isdir(versions_dir):
+        for ver in sorted(os.listdir(versions_dir), reverse=True):
+            if ver.startswith('v24.'):
+                p = os.path.join(versions_dir, ver, 'bin', 'node')
+                if os.path.isfile(p) and os.access(p, os.X_OK):
+                    try:
+                        out = subprocess.check_output([p, '-v'], text=True).strip()
+                        if out.startswith('v24.'):
+                            return p
+                    except Exception:
+                        pass
+    return None
+
+real_node24 = _find_node24()
+assert real_node24, 'node binary expected in PATH (or NVM v24.x)'
 ver_out = subprocess.check_output([real_node24, '-v'], text=True).strip()
 assert ver_out.startswith('v24.'), f'Expected local node v24.x for runtime check, got {ver_out}'
 
@@ -421,8 +447,28 @@ with tempfile.TemporaryDirectory() as sandbox:
             capture_output=True, text=True
         )
         assert r_bad_ngx.returncode not in (0, 2), 'Corrupt NGINX config must fail Puppet configtest gate'
+        os.remove(os.path.join(conf_d, 'broken.conf'))
+
+    # Split-port migration: NGINX upstream can target Docker backend on 3001 while systemd backend defaults remain 3000
+    upstream_port = 3001
+    if upstream_port in (ngx_port, ngx_vport, 8080):
+        upstream_port = 3003
+    expr_split = (
+        f"class {{ 'application::nginx': "
+        f"release_active => true, manage_package => false, manage_service => false, manage_ownership => false, manage_ipv6 => false, "
+        f"listen_port => {ngx_port}, nginx_verify_port => {ngx_vport}, backend_port => 3000, backend_upstream_port => {upstream_port}, {test_cmd_param}"
+        f"conf_d_dir => '{conf_d}', sites_available_dir => '{avail}', sites_enabled_dir => '{enabled}', www_dir => '{www}' }}"
+    )
+    r_split = subprocess.run(
+        ['puppet', 'apply', '--detailed-exitcodes', f'--modulepath={puppet_dir}/modules', '--certname', 'app-server', '-e', expr_split],
+        capture_output=True, text=True
+    )
+    assert r_split.returncode in (0, 2), f"application::nginx split-port apply failed:\n{r_split.stdout}\n{r_split.stderr}"
+    site_txt_split = open(site_file).read()
+    assert f"proxy_pass http://127.0.0.1:{upstream_port}/api/;" in site_txt_split
+    assert "proxy_pass http://127.0.0.1:3000/api/;" not in site_txt_split
 EOF
-echo "PASS (SPA routing, /api/ loopback proxy, default disabled, zero Nagios/Jenkins leakage, nginx -t passed)"
+echo "PASS (SPA routing, /api/ loopback proxy, default disabled, split upstream 3001 supported, zero Nagios/Jenkins leakage, nginx -t passed)"
 PASSED_COUNT=$((PASSED_COUNT + 1))
 
 # ------------------------------------------------------------------------------
@@ -2645,6 +2691,10 @@ with RuntimeSandbox(retain_releases=2) as sb:
     saw_503 = False
     phase = "pre"
     for fc_p, fbody_p, ac_p, abody_p, r_after, pc_p in observations:
+        # Phase in effect when this sample's GETs were issued. Each sample sends GET /, GET /api/health,
+        # then POST; maintenance may begin between the GETs and the POST, so the POST's 503 must not
+        # re-attribute the earlier (pre-maintenance) GET responses to the maintenance phase.
+        gets_phase = phase
         assert fc_p in (200, 503) and ac_p in (200, 503) and pc_p in (202, 503), (fc_p, ac_p, pc_p)
         if 503 in (fc_p, ac_p, pc_p):
             if fc_p == 503 and ac_p == 503 and pc_p == 503:
@@ -2659,8 +2709,8 @@ with RuntimeSandbox(retain_releases=2) as sb:
             fids = extract_meta_ids(fbody_p)
             bid = json.loads(abody_p).get("releaseId")
             assert len(fids) == 1 and bid == fids[0], f"MIXED RELEASE OBSERVED LIVE: frontend={fids}, backend={bid}"
-            expected = "1.0.0" if phase == "pre" else "1.0.1"
-            assert bid == expected, f"Unexpected release {bid} in phase {phase}"
+            expected = "1.0.0" if gets_phase == "pre" else "1.0.1"
+            assert bid == expected, f"Unexpected release {bid} in phase {gets_phase}"
 
     assert saw_503, f"Expected to observe 503 maintenance window during rollout; got {len(observations)} samples"
     pid_101 = sb.node_pid()

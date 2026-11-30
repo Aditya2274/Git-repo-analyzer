@@ -23,19 +23,25 @@ class application::nginx (
   Integer[1, 65535]           $listen_port           = 80,
   Optional[Integer[1, 65535]] $nginx_verify_port     = 8081,
   Integer[1, 65535]           $backend_port          = 3000,
+  Optional[Integer[1, 65535]] $backend_upstream_port = undef,
   Enum['127.0.0.1']           $backend_host          = '127.0.0.1',
   String[1]                   $nginx_bin             = '/usr/sbin/nginx',
   Optional[String[1]]         $nginx_configtest_cmd  = undef,
   String[1]                   $systemctl_bin         = '/bin/systemctl',
   Enum['systemd', 'base']     $service_provider      = 'systemd',
 ) {
+  $effective_backend_upstream_port = $backend_upstream_port ? {
+    undef   => $backend_port,
+    default => $backend_upstream_port,
+  }
+
   if $maintenance_flag_file !~ /^\// or $maintenance_flag_file =~ /[\r\n\0"']/ {
     fail("Invalid application::nginx maintenance_flag_file '${maintenance_flag_file}': must be a safe absolute path")
   }
 
   if $nginx_verify_port != undef {
-    if $nginx_verify_port == $listen_port or $nginx_verify_port == $backend_port or $nginx_verify_port == 8080 {
-      fail("application::nginx nginx_verify_port (${nginx_verify_port}) must not collide with listen_port (${listen_port}), backend_port (${backend_port}), or Nagios loopback port 8080")
+    if $nginx_verify_port == $listen_port or $nginx_verify_port == $effective_backend_upstream_port or $nginx_verify_port == 8080 {
+      fail("application::nginx nginx_verify_port (${nginx_verify_port}) must not collide with listen_port (${listen_port}), backend_upstream_port (${effective_backend_upstream_port}), or Nagios loopback port 8080")
     }
   }
   $effective_configtest_cmd = $nginx_configtest_cmd ? {

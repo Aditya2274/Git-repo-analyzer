@@ -1,0 +1,20 @@
+---
+# Release pin (ADR 013): Jenkins writes the Facter external fact
+#   /etc/puppetlabs/facter/facts.d/gra_release.yaml  (gra_release_version, gra_release_sha256)
+# via scripts/deploy_release.sh. Puppet only consumes it here. A missing or invalid fact fails
+# catalog compilation (fail-closed): no release, symlink, state or maintenance change occurs.
+# Before the first convergence with this data, pin the currently deployed release
+# (20261129-123918 / a78ab0565bdb7d7638542b00606dc9942e1c0917946e447c40792d8a2b8992b1)
+# together with the current public origin (all three keys are required).
+application::release_version: "%{facts.gra_release_version}"
+application::expected_sha256: "%{facts.gra_release_sha256}"
+application::require_release: true
+# CORS origin (ADR 013): third key of the same Jenkins-owned fact file (gra_public_origin), written
+# on every pin from the required Jenkins parameter PUBLIC_ORIGIN. The operator MUST update
+# PUBLIC_ORIGIN (and run a deployment) whenever Terraform changes the app-server public IP.
+# Missing/invalid origin fails closed in application::backend (no IP is ever committed here).
+application::cors_origin: "%{facts.gra_public_origin}"
+# ADR 013: Puppet-managed systemd backend on 127.0.0.1:3000 is the only runtime on app-server.
+# The C3 docker mode (backend_upstream_port 3001) is implemented but disabled (no Docker on EC2 2).
+application::deployment_mode: 'systemd'
+application::backend_port: 3000

@@ -13,6 +13,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# ADR 013: app-server site.pp catalogs need the live release-pin fact (fails closed without it).
+source "${SCRIPT_DIR}/lib/release_pin_env.sh"
 PUPPET_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 PROJECT_ROOT="$(cd "${PUPPET_DIR}/.." && pwd)"
 
@@ -167,33 +169,51 @@ PASSED_COUNT=$((PASSED_COUNT + 1))
 # ------------------------------------------------------------------------------
 # 10. Node Classification: cicd-server
 # ------------------------------------------------------------------------------
-echo -n "[Test 10/15] Node classification: cicd-server (common + nrpe::server)... "
+echo -n "[Test 10/15] Node classification: cicd-server (common + nrpe::server + docker + jenkins)... "
 python3 -c "
 with open('${PUPPET_DIR}/manifests/site.pp') as f:
     content = f.read()
 
 assert \"node 'cicd-server'\" in content, 'site.pp must define node cicd-server'
-block = content.split(\"node 'cicd-server'\")[1].split(\"node default\")[0]
-assert 'common' in block, 'cicd-server must include common'
-assert 'nrpe::server' in block, 'cicd-server must include nrpe::server'
+block = content.split(\"node 'cicd-server'\")[1].split('node default')[0]
+
+required_classes = ['common', 'nrpe::server', 'docker', 'jenkins']
+for cls in required_classes:
+    assert \"class { '%s': }\" % cls in block, f'cicd-server must include {cls}'
+
 assert 'nagios' not in block, 'cicd-server must not include nagios'
+assert 'nrpe::client' not in block, 'cicd-server must not include nrpe::client'
 "
-echo "PASS (cicd-server classified with common and nrpe::server)"
+echo "PASS (cicd-server classified with common, nrpe::server, docker, and jenkins)"
 PASSED_COUNT=$((PASSED_COUNT + 1))
 
 # ------------------------------------------------------------------------------
-# 11. Resource Dependency Ordering in site.pp (No Cycles)
+# 11. CICD Class Dependency Ordering in site.pp
 # ------------------------------------------------------------------------------
-echo -n "[Test 11/15] Resource dependency ordering in site.pp (-> arrow chaining)... "
+echo -n "[Test 11/15] CICD class dependency ordering in site.pp... "
 python3 -c "
 with open('${PUPPET_DIR}/manifests/site.pp') as f:
     content = f.read()
 
-# Check arrow chaining
-assert 'class { \'common\': }' in content, 'Classes must be declared'
-assert '->' in content, 'site.pp must enforce explicit dependency ordering via ->'
+block = content.split(\"node 'cicd-server'\")[1].split('node default')[0]
+
+ordered_classes = [
+    \"class { 'common': }\",
+    \"class { 'nrpe::server': }\",
+    \"class { 'docker': }\",
+    \"class { 'jenkins': }\"
+]
+
+positions = [block.find(cls) for cls in ordered_classes]
+
+assert all(pos >= 0 for pos in positions), 'CICD class declaration is incomplete'
+assert positions == sorted(positions), 'CICD classes must appear in the intended order'
+assert block.count('->') >= 3, 'CICD chain must contain all three ordering relationships'
+
+for cls in ordered_classes:
+    assert block.count(cls) == 1, f'Duplicate class declaration: {cls}'
 "
-echo "PASS (explicit class relationship chaining established without cycles)"
+echo "PASS (common -> nrpe::server -> docker -> jenkins ordering verified)"
 PASSED_COUNT=$((PASSED_COUNT + 1))
 
 # ------------------------------------------------------------------------------

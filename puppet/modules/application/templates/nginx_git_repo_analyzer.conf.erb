@@ -37,7 +37,7 @@ server {
     }
 
     location /api/ {
-        proxy_pass http://<%= @backend_host %>:<%= @backend_port %>/api/;
+        proxy_pass http://<%= @backend_host %>:<%= @effective_backend_upstream_port %>/api/;
         proxy_http_version 1.1;
         proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-Host $http_host;
@@ -87,7 +87,7 @@ server {
     index index.html;
 
     location /api/ {
-        proxy_pass http://<%= @backend_host %>:<%= @backend_port %>/api/;
+        proxy_pass http://<%= @backend_host %>:<%= @effective_backend_upstream_port %>/api/;
         proxy_http_version 1.1;
         proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-Host $http_host;

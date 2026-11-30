@@ -977,7 +977,7 @@ Before executing `terraform apply` or provisioning live AWS resources under Boun
      - On `puppet-server`, configure:
        ```yaml
        application::release_version: '1.0.0'
-       application::release_sha256: '<release-sha256-hash>'
+       application::expected_sha256: '<release-sha256-hash>'   # canonical key (see RELEASE_STAGING.md §6)
        ```
   3. **Execute Puppet Application Convergence**:
      - Trigger Puppet run on `app-server`:

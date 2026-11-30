@@ -15,6 +15,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# ADR 013: app-server site.pp catalogs need the live release-pin fact (fails closed without it).
+source "${SCRIPT_DIR}/lib/release_pin_env.sh"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 PUPPET_DIR="${PROJECT_ROOT}/puppet"
 

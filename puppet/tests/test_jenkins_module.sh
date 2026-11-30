@@ -12,11 +12,13 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# ADR 013: app-server site.pp catalogs need the live release-pin fact (fails closed without it).
+source "${SCRIPT_DIR}/lib/release_pin_env.sh"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 PUPPET_DIR="${PROJECT_ROOT}/puppet"
 
 PASSED_COUNT=0
-TOTAL_COUNT=21
+TOTAL_COUNT=23
 
 echo "=============================================================================="
 echo "Running Test Suite: Phase 7.2 (Puppet Jenkins Module)"
@@ -27,8 +29,8 @@ echo "==========================================================================
 # ------------------------------------------------------------------------------
 echo -n "[Test 1/${TOTAL_COUNT}] Module layout, Puppet DSL parser & ERB template validation... "
 mapfile -t JENKINS_PP < <(find "${PUPPET_DIR}/modules/jenkins/manifests" -type f -name '*.pp' | sort)
-if [[ ${#JENKINS_PP[@]} -lt 5 ]]; then
-  echo "FAILED: Expected 5 manifests in modules/jenkins/manifests"
+if [[ ${#JENKINS_PP[@]} -lt 6 ]]; then
+  echo "FAILED: Expected at least 6 manifests in modules/jenkins/manifests"
   exit 1
 fi
 puppet parser validate "${PUPPET_DIR}/manifests/site.pp" "${JENKINS_PP[@]}"
@@ -69,10 +71,10 @@ def compile_cicd():
 cat1 = compile_cicd()
 cat2 = compile_cicd()
 classes = set(cat1.get('classes', []))
-assert {'jenkins', 'jenkins::repo', 'jenkins::install', 'jenkins::config', 'jenkins::service'}.issubset(classes)
+assert {'jenkins', 'jenkins::repo', 'jenkins::install', 'jenkins::config', 'jenkins::plugins', 'jenkins::service'}.issubset(classes)
 assert [(r['type'], r['title']) for r in cat1['resources']] == [(r['type'], r['title']) for r in cat2['resources']]
 EOF
-echo "PASS (cicd-server catalog compiles deterministically with all 5 jenkins classes)"
+echo "PASS (cicd-server catalog compiles deterministically with all 6 jenkins classes)"
 PASSED_COUNT=$((PASSED_COUNT + 1))
 
 # ------------------------------------------------------------------------------
@@ -402,6 +404,7 @@ with tempfile.TemporaryDirectory() as tmpdir:
             "jenkins::jvm_xmx: '640m'\n"
             "jenkins::jenkins_version: '2.580.4'\n"
             "jenkins::jenkins_home: '/srv/jenkins'\n"
+            "jenkins::manage_users: false\n"
             "jenkins::manage_docker_group: false\n"
         )
     with open(hiera_yaml, 'w') as f:
@@ -428,7 +431,7 @@ with tempfile.TemporaryDirectory() as tmpdir:
     assert '-Xms256m -Xmx640m' in content
     assert 'JENKINS_HOME=/srv/jenkins' in content
 EOF
-echo "PASS (Hiera overrides for port, bind, heap, version, home, and docker group verified)"
+echo "PASS (Hiera overrides for port, bind, heap, version, home, and user/group management verified)"
 PASSED_COUNT=$((PASSED_COUNT + 1))
 
 # ------------------------------------------------------------------------------
@@ -496,7 +499,8 @@ with tempfile.TemporaryDirectory() as gdir:
     assert reachable('Whit[Completed_class[Nrpe::Server]]', 'Whit[Admissible_class[Jenkins]]')
     assert reachable('Whit[Completed_class[Jenkins::Repo]]', 'Whit[Admissible_class[Jenkins::Install]]')
     assert reachable('Whit[Completed_class[Jenkins::Install]]', 'Whit[Admissible_class[Jenkins::Config]]')
-    assert reachable('Whit[Completed_class[Jenkins::Config]]', 'Whit[Admissible_class[Jenkins::Service]]')
+    assert reachable('Whit[Completed_class[Jenkins::Config]]', 'Whit[Admissible_class[Jenkins::Plugins]]')
+    assert reachable('Whit[Completed_class[Jenkins::Plugins]]', 'Whit[Admissible_class[Jenkins::Service]]')
 
     # Resource-level critical ordering paths
     assert reachable('Exec[jenkins_apt_gpg_key]', 'File[/etc/apt/keyrings/jenkins-keyring.asc]')
@@ -564,6 +568,7 @@ esac
         expr = (
             f"class {{ 'jenkins': "
             f"enforce_node => false, manage_repo => false, manage_packages => false, "
+            f"manage_plugins => false, "
             f"manage_users => false, manage_ownership => false, manage_docker_group => false, "
             f"manage_service => true, service_provider => 'base', "
             f"systemctl_bin => '{fake_systemctl}', "
@@ -890,6 +895,526 @@ assert 'CrumbResponseSchema' in live_src
 assert 'controllerOrigin' in live_src
 EOF
 echo "PASS (Wildcard 0.0.0.0:8080 rationale, NRPE 127.0.0.1:8080, backend connectivity & SG boundary verified)"
+PASSED_COUNT=$((PASSED_COUNT + 1))
+
+# ------------------------------------------------------------------------------
+# 22. Jenkins Plugin Provisioning Catalog & Toggle Verification
+# ------------------------------------------------------------------------------
+echo -n "[Test 22/${TOTAL_COUNT}] Jenkins plugin provisioning resources, dependencies, guards & disable toggle... "
+python3 - << 'EOF'
+import json
+import os
+import subprocess
+import tempfile
+import yaml
+
+puppet_dir = os.environ['PUPPET_DIR']
+
+def compile_catalog(hiera_config):
+    res = subprocess.run([
+        'puppet', 'catalog', 'find', 'cicd-server',
+        '--terminus=compiler',
+        '--certname', 'cicd-server',
+        f'--modulepath={puppet_dir}/modules',
+        f'--hiera_config={hiera_config}',
+        '--manifest', f'{puppet_dir}/manifests/site.pp',
+        '--color=false',
+        '--render-as=json',
+    ], capture_output=True, text=True)
+    assert res.returncode == 0, f'Catalog compilation failed: {res.stderr}'
+    return json.loads(res.stdout[res.stdout.index('{'):])
+
+def index_resources(catalog):
+    return {
+        (r['type'], r['title']): r.get('parameters', {})
+        for r in catalog['resources']
+    }
+
+# Enabled catalog: inspect the real cicd-server Hiera configuration.
+enabled = index_resources(compile_catalog(f'{puppet_dir}/hiera.yaml'))
+
+manager_dir = '/usr/local/lib/jenkins-plugin-manager'
+manager_jar = f'{manager_dir}/jenkins-plugin-manager-2.16.0.jar'
+manifest_dir = '/etc/jenkins'
+manifest_file = f'{manifest_dir}/plugins.txt'
+cache_dir = '/var/cache/jenkins-plugin-manager'
+staging_dir = f'{cache_dir}/staging'
+inputs_file = f'{cache_dir}/inputs.sha256'
+staging_manifest = f'{cache_dir}/staging.sha256'
+live_dir = '/var/lib/jenkins/plugins'
+
+required_resources = [
+    ('File', manager_dir),
+    ('File', manifest_dir),
+    ('File', manifest_file),
+    ('File', cache_dir),
+    ('File', staging_dir),
+    ('File', live_dir),
+    ('Exec', 'jenkins_plugin_manager_download'),
+    ('Exec', 'jenkins_plugins_resolve'),
+    ('Exec', 'jenkins_plugins_sync'),
+]
+for resource in required_resources:
+    assert resource in enabled, f'Missing plugin resource: {resource}'
+
+# Manifest deployment.
+manifest = enabled[('File', manifest_file)]
+assert manifest['ensure'] == 'file'
+assert manifest['source'] == 'puppet:///modules/jenkins/plugins.txt'
+assert manifest['owner'] == 'root'
+assert manifest['group'] == 'root'
+assert manifest['mode'] == '0644'
+
+# Manager download: checksum-guarded atomic temporary-file replacement.
+download = enabled[('Exec', 'jenkins_plugin_manager_download')]
+download_cmd = download['command']
+download_guard = download['unless']
+assert 'creates' not in download, 'checksum-guarded download must not use creates'
+assert download_cmd.startswith("/bin/bash -o pipefail -c '"), download_cmd
+assert '/usr/bin/curl --fail --location --silent --show-error --retry 2' in download_cmd
+assert f'--output "{manager_jar}.tmp" "https://github.com/jenkinsci/plugin-installation-manager-tool/releases/download/2.16.0/jenkins-plugin-manager-2.16.0.jar"' in download_cmd
+assert '/usr/bin/printf "%s  %s\\n" "b3e9704f8259ec3d0479703039e2ad5a0a15abb97808ad70d5a59ba2fdd73197" "' + manager_jar + '.tmp" | /usr/bin/sha256sum --check --status' in download_cmd
+assert f'/bin/chmod 0644 "{manager_jar}.tmp"' in download_cmd
+assert f'/bin/mv -f "{manager_jar}.tmp" "{manager_jar}"' in download_cmd
+tmp_sha_idx = download_cmd.index(f'"{manager_jar}.tmp" | /usr/bin/sha256sum --check --status')
+mv_idx = download_cmd.index(f'/bin/mv -f "{manager_jar}.tmp" "{manager_jar}"')
+assert tmp_sha_idx < mv_idx, 'temporary JAR must be checksum-verified before final move'
+assert download_guard == (
+    "/bin/bash -c '/usr/bin/printf \"%s  %s\\n\" "
+    "\"b3e9704f8259ec3d0479703039e2ad5a0a15abb97808ad70d5a59ba2fdd73197\" "
+    "\"/usr/local/lib/jenkins-plugin-manager/jenkins-plugin-manager-2.16.0.jar\" "
+    "| /usr/bin/sha256sum --check --status'"
+)
+download_requires = download.get('require', [])
+if isinstance(download_requires, str):
+    download_requires = [download_requires]
+assert f'File[{manager_dir}]' in download_requires
+assert 'Package[curl]' in download_requires
+
+# Resolver: pinned manifest, Jenkins WAR, update center and checksum guards.
+resolver = enabled[('Exec', 'jenkins_plugins_resolve')]
+resolve_cmd = resolver['command']
+resolve_guard = resolver['unless']
+for expected in (
+    manager_jar,
+    manifest_file,
+    staging_dir,
+    '/usr/share/java/jenkins.war',
+    '2.580.3',
+    '--clean-download-directory',
+    '--latest false',
+    staging_manifest,
+    inputs_file,
+):
+    assert expected in resolve_cmd, f'Resolver command missing {expected!r}'
+assert 'sha256sum --status --check' in resolve_guard
+assert inputs_file in resolve_guard
+assert staging_manifest in resolve_guard
+
+resolver_requires = resolver.get('require', [])
+if isinstance(resolver_requires, str):
+    resolver_requires = [resolver_requires]
+for expected in (
+    'Exec[jenkins_plugin_manager_download]',
+    f'File[{manifest_file}]',
+    f'File[{staging_dir}]',
+    'Package[jenkins]',
+    'Package[openjdk-21-jre-headless]',
+):
+    assert expected in resolver_requires, f'Resolver missing dependency {expected}'
+
+# Live plugin directory ownership and permissions.
+live = enabled[('File', live_dir)]
+assert live['ensure'] == 'directory'
+assert live['owner'] == 'jenkins'
+assert live['group'] == 'jenkins'
+assert live['mode'] == '0750'
+
+# Synchronization: only plugin archives, checksum comparison, and service refresh.
+sync = enabled[('Exec', 'jenkins_plugins_sync')]
+sync_cmd = sync['command']
+sync_check = sync['unless']
+assert '--archive' in sync_cmd
+assert '--checksum' in sync_cmd
+assert "--include='*.jpi'" in sync_cmd
+assert "--include='*.hpi'" in sync_cmd
+assert "--exclude='*'" in sync_cmd
+assert '--chown=jenkins:jenkins' in sync_cmd
+assert staging_dir in sync_cmd and live_dir in sync_cmd
+assert '--dry-run' in sync_check
+assert '--itemize-changes' in sync_check
+assert '--checksum' in sync_check
+assert 'pipefail' in sync_check
+assert '/usr/bin/awk' in sync_check
+assert "BEGIN { changed = 0 }" in sync_check
+assert "/^>/ { changed = 1 }" in sync_check
+assert "exit changed ? 1 : 0" in sync_check
+assert 'onlyif' not in sync
+assert 'unless' in sync
+
+# Behavioral guard test: clean, changed, and failed rsync outcomes.
+with tempfile.TemporaryDirectory() as tmp:
+    fake_rsync = os.path.join(tmp, 'rsync')
+    scenario_file = os.path.join(tmp, 'scenario')
+
+    with open(fake_rsync, 'w') as f:
+        f.write("""#!/bin/bash
+case "$(cat "$SCENARIO_FILE")" in
+  clean) exit 0 ;;
+  changed)
+    echo '>f+++++++++ plugin.jpi'
+    exit 0
+    ;;
+  failure)
+    echo 'rsync: simulated I/O error' >&2
+    exit 23
+    ;;
+  *) exit 99 ;;
+esac
+""")
+    os.chmod(fake_rsync, 0o755)
+
+    test_guard = sync_check.replace('/usr/bin/rsync', fake_rsync)
+    scenarios = [
+        ('clean', 0),
+        ('changed', 1),
+        ('failure', 23),
+    ]
+
+    for scenario, expected_exit in scenarios:
+        with open(scenario_file, 'w') as f:
+            f.write(scenario)
+
+        env = os.environ.copy()
+        env['SCENARIO_FILE'] = scenario_file
+        result = subprocess.run(
+            ['/bin/bash', '-c', test_guard],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert result.returncode == expected_exit, (
+            f'rsync guard scenario {scenario}: expected exit '
+            f'{expected_exit}, got {result.returncode}; '
+            f'stdout={result.stdout}; stderr={result.stderr}'
+        )
+
+sync_requires = sync.get('require', [])
+if isinstance(sync_requires, str):
+    sync_requires = [sync_requires]
+for expected in (
+    'Exec[jenkins_plugins_resolve]',
+    f'File[{live_dir}]',
+    'Package[rsync]',
+    'Package[util-linux]',
+):
+    assert expected in sync_requires, f'Sync missing dependency {expected}'
+
+assert sync.get('notify') == 'Service[jenkins]', (
+    'Plugin synchronization must notify the Jenkins service when enabled'
+)
+
+# Disabled catalog: use an isolated Hiera hierarchy with plugin management off.
+with tempfile.TemporaryDirectory() as tmpdir:
+    override_path = os.path.join(tmpdir, 'override.yaml')
+    hiera_path = os.path.join(tmpdir, 'hiera.yaml')
+
+    with open(override_path, 'w') as f:
+        yaml.safe_dump({'jenkins::manage_plugins': False}, f)
+
+    with open(hiera_path, 'w') as f:
+        yaml.safe_dump({
+            'version': 5,
+            'defaults': {'datadir': tmpdir, 'data_hash': 'yaml_data'},
+            'hierarchy': [
+                {'name': 'Test override', 'path': 'override.yaml'},
+                {
+                    'name': 'Common defaults',
+                    'path': os.path.join(puppet_dir, 'hieradata/common.yaml'),
+                },
+            ],
+        }, f, sort_keys=False)
+
+    disabled = index_resources(compile_catalog(hiera_path))
+
+    plugin_resource_titles = {
+        ('File', manager_dir),
+        ('File', manifest_dir),
+        ('File', manifest_file),
+        ('File', cache_dir),
+        ('File', staging_dir),
+        ('File', live_dir),
+        ('Exec', 'jenkins_plugin_manager_download'),
+        ('Exec', 'jenkins_plugins_resolve'),
+        ('Exec', 'jenkins_plugins_sync'),
+    }
+    present = plugin_resource_titles.intersection(disabled)
+    assert not present, (
+        f'Plugin resources remain when manage_plugins=false: {sorted(present)}'
+    )
+
+EOF
+echo "PASS (enabled plugin catalog, dependencies, checksum guards, sync notification & disabled toggle verified)"
+PASSED_COUNT=$((PASSED_COUNT + 1))
+
+# ------------------------------------------------------------------------------
+# 23. Jenkins Plugin Manager Checksum Behavior (Sandboxed Local Fixtures)
+# ------------------------------------------------------------------------------
+echo -n "[Test 23/${TOTAL_COUNT}] Plugin manager checksum behavior with local fixtures and mocked download... "
+python3 - << 'EOF'
+import hashlib
+import json
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+
+puppet_dir = os.environ['PUPPET_DIR']
+expected_sha = 'b3e9704f8259ec3d0479703039e2ad5a0a15abb97808ad70d5a59ba2fdd73197'
+manifest_jar = '/usr/local/lib/jenkins-plugin-manager/jenkins-plugin-manager-2.16.0.jar'
+
+res = subprocess.run([
+    'puppet', 'catalog', 'find', 'cicd-server',
+    '--terminus=compiler',
+    '--certname', 'cicd-server',
+    f'--modulepath={puppet_dir}/modules',
+    f'--hiera_config={puppet_dir}/hiera.yaml',
+    '--manifest', f'{puppet_dir}/manifests/site.pp',
+    '--color=false',
+    '--render-as=json',
+], capture_output=True, text=True)
+assert res.returncode == 0, f'Catalog compilation failed: {res.stderr}'
+catalog = json.loads(res.stdout[res.stdout.index('{'):])
+resources = {(r['type'], r['title']): r.get('parameters', {}) for r in catalog['resources']}
+download = resources[('Exec', 'jenkins_plugin_manager_download')]
+command = download['command']
+guard = download['unless']
+
+# Production command safety contract: absolute curl path, tmp verification, mv only after check.
+assert '/usr/bin/curl --fail --location --silent --show-error --retry 2' in command
+assert f'{manifest_jar}.tmp' in command
+assert '/usr/bin/sha256sum --check --status' in command
+assert command.index(f'"{manifest_jar}.tmp" | /usr/bin/sha256sum --check --status') < command.index(f'/bin/mv -f "{manifest_jar}.tmp" "{manifest_jar}"')
+assert expected_sha in guard and manifest_jar in guard
+
+real_sha256sum = shutil.which('sha256sum')
+real_chmod = shutil.which('chmod')
+real_mv = shutil.which('mv')
+assert real_sha256sum and real_chmod and real_mv, 'required local utilities missing'
+
+
+def sha256(path):
+    return hashlib.sha256(open(path, 'rb').read()).hexdigest()
+
+
+def make_mock_curl(bin_dir, mode, payload=b'valid-plugin-manager-jar', marker_path=None):
+    mock = os.path.join(bin_dir, 'curl')
+    payload_path = os.path.join(bin_dir, 'payload.bin')
+    with open(payload_path, 'wb') as f:
+        f.write(payload)
+    marker_line = f'echo invoked >> "{marker_path}"' if marker_path else ':'
+    with open(mock, 'w') as f:
+        f.write(f"""#!/usr/bin/env bash
+set -euo pipefail
+mode="{mode}"
+payload="{payload_path}"
+{marker_line}
+out=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --output)
+      out="$2"
+      shift 2
+      ;;
+    --output=*)
+      out="${{1#*=}}"
+      shift
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+[[ -n "$out" ]] || {{ echo "mock curl missing --output" >&2; exit 97; }}
+case "$mode" in
+  valid)
+    cat "$payload" > "$out"
+    ;;
+  invalid)
+    printf 'corrupt-plugin-manager-jar' > "$out"
+    ;;
+  fail_no_file)
+    exit 22
+    ;;
+  fail_partial)
+    printf 'partial' > "$out"
+    exit 22
+    ;;
+  *)
+    echo "unknown mock curl mode: $mode" >&2
+    exit 98
+    ;;
+esac
+""")
+    os.chmod(mock, 0o755)
+    return mock
+
+
+def sandbox_paths(root):
+    jar = os.path.join(root, 'usr', 'local', 'lib', 'jenkins-plugin-manager', 'jenkins-plugin-manager-2.16.0.jar')
+    tmp = jar + '.tmp'
+    os.makedirs(os.path.dirname(jar), exist_ok=True)
+    return jar, tmp
+
+
+def sandbox_command(cmd, mock_curl, jar, tmp):
+    tmp_placeholder = '__SANDBOX_MANAGER_TMP__'
+    jar_placeholder = '__SANDBOX_MANAGER_JAR__'
+    return (cmd
+            .replace('/usr/bin/curl', mock_curl)
+            .replace(manifest_jar + '.tmp', tmp_placeholder)
+            .replace(manifest_jar, jar_placeholder)
+            .replace(tmp_placeholder, tmp)
+            .replace(jar_placeholder, jar))
+
+
+def sandbox_guard(g, jar):
+    return g.replace(manifest_jar, jar)
+
+
+def run_shell(script, cwd):
+    return subprocess.run(['/bin/bash', '-c', script], cwd=cwd, capture_output=True, text=True)
+
+
+with tempfile.TemporaryDirectory() as td:
+    valid_payload = b'valid-plugin-manager-jar-v2.16.0'
+    expected_sha_local = hashlib.sha256(valid_payload).hexdigest()
+
+    def make_local_cmd_guard(root, mock_curl):
+        jar, tmp = sandbox_paths(root)
+        cmd = sandbox_command(command, mock_curl, jar, tmp)
+        grd = sandbox_guard(guard, jar)
+        # Replace the expected SHA in local sandbox checks with the fixture SHA.
+        cmd = cmd.replace(expected_sha, expected_sha_local)
+        grd = grd.replace(expected_sha, expected_sha_local)
+        return jar, tmp, cmd, grd
+
+    # 1) Correct existing JAR skips download.
+    root = os.path.join(td, 'correct-existing')
+    os.makedirs(root, exist_ok=True)
+    bin_dir = os.path.join(root, 'bin')
+    os.makedirs(bin_dir, exist_ok=True)
+    marker = os.path.join(root, 'curl.invoked')
+    mock = make_mock_curl(bin_dir, 'fail_no_file', payload=valid_payload, marker_path=marker)
+    jar, tmp, cmd, grd = make_local_cmd_guard(root, mock)
+    with open(jar, 'wb') as f:
+        f.write(valid_payload)
+    r = run_shell(grd, root)
+    assert r.returncode == 0, f'correct existing JAR should satisfy unless: {r.stderr}'
+    assert not os.path.exists(marker), 'correct existing JAR must not invoke curl/download command'
+
+    # 2) Missing JAR downloads and installs valid content.
+    root = os.path.join(td, 'missing-jar')
+    os.makedirs(root, exist_ok=True)
+    bin_dir = os.path.join(root, 'bin')
+    os.makedirs(bin_dir, exist_ok=True)
+    mock = make_mock_curl(bin_dir, 'valid', payload=valid_payload)
+    jar, tmp, cmd, grd = make_local_cmd_guard(root, mock)
+    assert not os.path.exists(jar)
+    r_guard = run_shell(grd, root)
+    assert r_guard.returncode != 0, 'missing JAR must not satisfy unless'
+    r = run_shell(cmd, root)
+    assert r.returncode == 0, f'valid download should install: {r.stdout}\n{r.stderr}'
+    assert os.path.isfile(jar)
+    assert sha256(jar) == expected_sha_local
+    assert not os.path.exists(tmp)
+
+    # 3) Invalid downloaded content is rejected.
+    root = os.path.join(td, 'invalid-download')
+    os.makedirs(root, exist_ok=True)
+    bin_dir = os.path.join(root, 'bin')
+    os.makedirs(bin_dir, exist_ok=True)
+    mock = make_mock_curl(bin_dir, 'invalid', payload=valid_payload)
+    jar, tmp, cmd, grd = make_local_cmd_guard(root, mock)
+    r = run_shell(cmd, root)
+    assert r.returncode != 0, 'invalid downloaded JAR must be rejected'
+    assert not os.path.exists(jar), 'invalid download must not install final JAR'
+    assert os.path.exists(tmp), 'rejected temp file should remain for diagnosis/no silent move'
+
+    # 4) Existing corrupted JAR is replaced only after successful verification.
+    root = os.path.join(td, 'corrupted-existing')
+    os.makedirs(root, exist_ok=True)
+    bin_dir = os.path.join(root, 'bin')
+    os.makedirs(bin_dir, exist_ok=True)
+    mock = make_mock_curl(bin_dir, 'valid', payload=valid_payload)
+    jar, tmp, cmd, grd = make_local_cmd_guard(root, mock)
+    with open(jar, 'wb') as f:
+        f.write(b'corrupted-existing-jar')
+    old = sha256(jar)
+    assert old != expected_sha_local
+    r_guard = run_shell(grd, root)
+    assert r_guard.returncode != 0, 'corrupted existing JAR must fail unless guard'
+    r = run_shell(cmd, root)
+    assert r.returncode == 0, f'valid replacement should succeed: {r.stdout}\n{r.stderr}'
+    assert sha256(jar) == expected_sha_local
+
+    # 5) Failed download does not install incomplete content.
+    root = os.path.join(td, 'failed-download')
+    os.makedirs(root, exist_ok=True)
+    bin_dir = os.path.join(root, 'bin')
+    os.makedirs(bin_dir, exist_ok=True)
+    mock = make_mock_curl(bin_dir, 'fail_no_file', payload=valid_payload)
+    jar, tmp, cmd, grd = make_local_cmd_guard(root, mock)
+    with open(jar, 'wb') as f:
+        f.write(b'known-good-existing')
+    before_bytes = open(jar, 'rb').read()
+    before = sha256(jar)
+    r = run_shell(cmd, root)
+    assert r.returncode != 0, 'failed download must fail command'
+    assert os.path.exists(jar)
+    assert open(jar, 'rb').read() == before_bytes
+    assert sha256(jar) == before, 'failed download must not replace existing JAR'
+    assert not os.path.exists(tmp)
+
+    # 6) Checksum mismatch never replaces an existing JAR.
+    root = os.path.join(td, 'checksum-mismatch')
+    os.makedirs(root, exist_ok=True)
+    bin_dir = os.path.join(root, 'bin')
+    os.makedirs(bin_dir, exist_ok=True)
+    mock = make_mock_curl(bin_dir, 'invalid', payload=valid_payload)
+    jar, tmp, cmd, grd = make_local_cmd_guard(root, mock)
+    with open(jar, 'wb') as f:
+        f.write(b'known-good-existing')
+    before_bytes = open(jar, 'rb').read()
+    before = sha256(jar)
+    r = run_shell(cmd, root)
+    assert r.returncode != 0, 'checksum mismatch must fail command'
+    assert open(jar, 'rb').read() == before_bytes
+    assert sha256(jar) == before, 'checksum mismatch must never replace existing JAR'
+    assert os.path.exists(tmp), 'mismatch should leave temp file, not final JAR'
+
+    # 7) Partial download failure never replaces an existing JAR.
+    root = os.path.join(td, 'partial-download')
+    os.makedirs(root, exist_ok=True)
+    bin_dir = os.path.join(root, 'bin')
+    os.makedirs(bin_dir, exist_ok=True)
+    mock = make_mock_curl(bin_dir, 'fail_partial', payload=valid_payload)
+    jar, tmp, cmd, grd = make_local_cmd_guard(root, mock)
+    with open(jar, 'wb') as f:
+        f.write(b'known-good-existing')
+    before_bytes = open(jar, 'rb').read()
+    before = sha256(jar)
+    r = run_shell(cmd, root)
+    assert r.returncode != 0, 'partial download failure must fail command'
+    assert open(jar, 'rb').read() == before_bytes
+    assert sha256(jar) == before, 'partial download must leave existing JAR byte-for-byte unchanged'
+    assert os.path.exists(tmp), 'partial download should leave temp file at temp path'
+    assert open(tmp, 'rb').read() == b'partial'
+    assert os.path.realpath(jar) == jar
+    assert not os.path.samefile(jar, tmp) if os.path.exists(jar) and os.path.exists(tmp) else True
+EOF
+echo "PASS (checksum guard skip/no-curl, valid install, invalid reject, corrupted replace, failed download, mismatch no-replace, partial-download no-replace verified)"
 PASSED_COUNT=$((PASSED_COUNT + 1))
 
 echo "=============================================================================="

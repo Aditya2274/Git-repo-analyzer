@@ -19,7 +19,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CICD_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 PROJECT_ROOT="$(cd "${CICD_DIR}/.." && pwd)"
-JENKINSFILE="${PROJECT_ROOT}/Jenkinsfile"
+# The sandboxed analyzer pipeline contract now lives in Jenkinsfile.analyzer; the root
+# Jenkinsfile is the application deployment pipeline (validated by test_jenkinsfile_compile.sh).
+JENKINSFILE="${PROJECT_ROOT}/Jenkinsfile.analyzer"
 
 TEST_TMP="$(mktemp -d /tmp/test_checkpoint_7_1.XXXXXX)"
 trap 'rm -rf "${TEST_TMP}"' EXIT

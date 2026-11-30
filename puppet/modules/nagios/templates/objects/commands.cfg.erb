@@ -42,6 +42,18 @@ define command {
     command_line    $USER1$/check_http -I 127.0.0.1 -p $ARG1$
 }
 
+# Loopback HTTP content check: port, URI and a required response substring.
+define command {
+    command_name    check_http_content
+    command_line    $USER1$/check_http -I 127.0.0.1 -p $ARG1$ -u '$ARG2$' -s '$ARG3$'
+}
+
+# Memory-pressure indicator (stock plugin; thresholds are percent of swap FREE, see ADR 005).
+define command {
+    command_name    check_local_swap
+    command_line    $USER1$/check_swap -w $ARG1$ -c $ARG2$
+}
+
 # Contact notification commands (safe demonstration logging)
 define command {
     command_name    notify-host-by-email
