@@ -5,6 +5,7 @@
 certname = {{ puppet_certname | default('puppet-server') }}
 server = {{ puppet_certname | default('puppet-server') }}
 environment = {{ puppet_environment | default('production') }}
+environmentpath = {{ puppet_environment_path | default('/etc/puppet/code/environments') }}
 runinterval = {{ puppet_runinterval | default('30m') }}
 
 [server]

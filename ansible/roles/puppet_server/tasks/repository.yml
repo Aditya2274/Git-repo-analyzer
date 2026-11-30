@@ -323,20 +323,26 @@
     - (not puppetserver_bin_stat.stat.exists) or (not puppetserver_bin_stat.stat.executable)
 
 - name: Verify installed Puppet Server version is Puppet 8 series
-  ansible.builtin.command:
-    cmd: "{{ puppet_bin_dir | default('/usr/bin') }}/puppetserver --version"
-  register: puppetserver_version_output
+  ansible.builtin.shell:
+    cmd: |
+      version_output="$({{ puppet_bin_dir | default('/usr/bin') }}/puppetserver --version)"
+      printf '%s\n' "$version_output"
+      printf '%s\n' "$version_output" | grep -Eq '^puppetserver version: 8[.]'
+  register: puppetserver_version_check
   changed_when: false
+  failed_when: false
   when: not ansible_check_mode
 
 - name: Fail if installed Puppet Server version is not Puppet 8 series
   ansible.builtin.fail:
     msg: >
-      CRITICAL ERROR: Installed Puppet Server version '{{ puppetserver_version_output.stdout | trim }}'
-      is not Puppet 8 series. Expected version starting with 'puppetserver version: 8.'.
+      CRITICAL ERROR: Installed Puppet Server version
+      '{{ puppetserver_version_check.stdout | default("unknown") | trim }}'
+      is not Puppet 8 series. Expected version starting with
+      'puppetserver version: 8.'.
   when:
     - not ansible_check_mode
-    - not (puppetserver_version_output.stdout | trim is match('^puppetserver version: 8\.'))
+    - puppetserver_version_check.rc != 0
 
 - name: Verify Java 21 runtime is available for Puppet Server
   ansible.builtin.command:

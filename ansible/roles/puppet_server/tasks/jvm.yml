@@ -15,11 +15,11 @@
       Cannot tune JVM heap memory safely.
   when: not puppet_default_stat.stat.exists
 
-- name: Tune JVM heap memory in /etc/default/puppetserver (-Xms1g -Xmx1g)
+- name: Tune JVM heap memory in /etc/default/puppetserver (-Xms512m -Xmx768m)
   ansible.builtin.replace:
     path: "{{ puppet_server_default_file | default('/etc/default/puppetserver') }}"
     regexp: '^([ \t]*JAVA_ARGS="[^"]*?)-Xms[0-9]+[gGmMkK]\s+-Xmx[0-9]+[gGmMkK]'
-    replace: "\\1-Xms{{ puppet_jvm_xms | default('1g') }} -Xmx{{ puppet_jvm_xmx | default('1g') }}"
+    replace: "\\1-Xms{{ puppet_jvm_xms | default('512m') }} -Xmx{{ puppet_jvm_xmx | default('768m') }}"
   register: puppet_jvm_heap_replace
   notify: restart puppetserver
 
@@ -39,8 +39,8 @@
         | select('match', '^JAVA_ARGS=')
         | list
       }}
-    expected_xms: "-Xms{{ puppet_jvm_xms | default('1g') }}"
-    expected_xmx: "-Xmx{{ puppet_jvm_xmx | default('1g') }}"
+    expected_xms: "-Xms{{ puppet_jvm_xms | default('512m') }}"
+    expected_xmx: "-Xmx{{ puppet_jvm_xmx | default('768m') }}"
   ansible.builtin.assert:
     that:
       - java_args_lines | length == 1

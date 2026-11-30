@@ -7,6 +7,7 @@
 #            - Systemd drop-in JVM heap (-Xms384m -Xmx512m), port 8080, single
 #              controller executor, no anonymous access, and Docker group
 #              membership (jenkins::config)
+#            - Pinned Jenkins plugins & dependency resolution (jenkins::plugins)
 #            - Systemd daemon reload & service lifecycle (jenkins::service)
 # Target: cicd-server (EC2 3) exclusively.
 # Security & Boundary Notes:
@@ -42,6 +43,7 @@ class jenkins (
   Boolean                                           $manage_ownership     = true,
   Boolean                                           $manage_service       = true,
   Boolean                                           $manage_docker_group  = true,
+  Boolean                                           $manage_plugins       = true,
   Enum['openjdk-21-jre-headless', 'openjdk-21-jre'] $java_package         = 'openjdk-21-jre-headless',
   Pattern[/^[0-9]+\.[0-9]+(?:\.[0-9]+)?$/]          $jenkins_version      = '2.580.3',
   Boolean                                           $pin_package_version  = true,
@@ -156,6 +158,20 @@ class jenkins (
     systemd_dropin_file => $systemd_dropin_file,
   }
 
+  class { 'jenkins::plugins':
+    manage_plugins  => $manage_plugins,
+    manage_ownership => $manage_ownership,
+    manage_service  => $manage_service,
+    manage_packages => $manage_packages,
+    jenkins_user    => $jenkins_user,
+    jenkins_group   => $jenkins_group,
+    jenkins_home    => $jenkins_home,
+    service_name    => $service_name,
+    jenkins_version => $jenkins_version,
+    package_name    => $package_name,
+    java_package    => $java_package,
+  }
+
   class { 'jenkins::service':
     manage_service      => $manage_service,
     manage_packages     => $manage_packages,
@@ -170,10 +186,12 @@ class jenkins (
   contain jenkins::repo
   contain jenkins::install
   contain jenkins::config
+  contain jenkins::plugins
   contain jenkins::service
 
   Class['jenkins::repo']
   -> Class['jenkins::install']
   -> Class['jenkins::config']
+  -> Class['jenkins::plugins']
   -> Class['jenkins::service']
 }

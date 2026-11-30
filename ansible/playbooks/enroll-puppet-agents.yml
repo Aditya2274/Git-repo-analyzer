@@ -1,4 +1,15 @@
 ---
+- name: Deploy repository Puppet code before agent enrollment
+  hosts: puppet_server
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Deploy and validate Puppet code
+      ansible.builtin.include_role:
+        name: puppet_server
+        tasks_from: deploy_code.yml
+
 # ==============================================================================
 # Playbook: enroll-puppet-agents.yml
 # Purpose: Checkpoint 4.5 - Controlled Puppet CA Enrollment & Supervised Handover
@@ -15,15 +26,35 @@
 - name: "Checkpoint 4.5: Step 1 - Pre-Enrollment Connectivity Verification and Offline CSR Sync"
   hosts: puppet_agents
   become: true
-  gather_facts: false
+  gather_facts: true
   any_errors_fatal: true
   tasks:
+    - name: Run Puppet Agent preflight checks
+      ansible.builtin.include_role:
+        name: puppet_agent
+        tasks_from: preflight.yml
+
+    - name: Configure Puppet 8 APT repository
+      ansible.builtin.include_role:
+        name: puppet_agent
+        tasks_from: repository.yml
+
+    - name: Install and verify Puppet Agent package
+      ansible.builtin.include_role:
+        name: puppet_agent
+        tasks_from: install.yml
+
+    - name: Configure Puppet Agent
+      ansible.builtin.include_role:
+        name: puppet_agent
+        tasks_from: config.yml
+
     - name: Verify TCP 8140 reachability from agent to Puppet Server
       ansible.builtin.include_role:
         name: puppet_agent
         tasks_from: connectivity.yml
 
-    - name: Ensure any offline-generated agent CSR is verified and submitted to Puppet Server CA
+    - name: Ensure agent CSR is verified and submitted to Puppet Server CA
       ansible.builtin.include_role:
         name: puppet_agent
         tasks_from: csr.yml

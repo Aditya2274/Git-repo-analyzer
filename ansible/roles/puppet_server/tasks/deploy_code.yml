@@ -1,0 +1,109 @@
+---
+# Deploy repository Puppet code to the Puppet Server production environment.
+
+- name: Check that the local Puppet code source exists
+  ansible.builtin.stat:
+    path: "{{ puppet_code_source }}"
+  delegate_to: localhost
+  become: false
+  register: puppet_code_source_stat
+
+- name: Validate local Puppet code source
+  ansible.builtin.assert:
+    that:
+      - puppet_code_source_stat.stat.exists
+      - puppet_code_source_stat.stat.isdir
+    fail_msg: "Puppet code source is missing or is not a directory."
+
+- name: Check required Puppet code components
+  ansible.builtin.stat:
+    path: "{{ puppet_code_source }}/{{ item }}"
+  loop:
+    - manifests/site.pp
+    - hiera.yaml
+    - hieradata/common.yaml
+    - modules
+  delegate_to: localhost
+  become: false
+  register: puppet_code_component_stats
+
+- name: Validate required Puppet code components
+  ansible.builtin.assert:
+    that:
+      - item.stat.exists
+      - (item.stat.isdir if item.item == 'modules' else item.stat.isreg)
+    fail_msg: "Required Puppet code component is missing or has the wrong type: {{ item.item }}"
+  loop: "{{ puppet_code_component_stats.results }}"
+
+- name: Ensure production environment directory exists
+  ansible.builtin.file:
+    path: "{{ puppet_environment_dir }}"
+    state: directory
+    owner: "{{ puppet_code_owner }}"
+    group: "{{ puppet_code_group }}"
+    mode: "0750"
+
+- name: Deploy Puppet manifests
+  ansible.builtin.copy:
+    src: "{{ puppet_code_source }}/manifests/"
+    dest: "{{ puppet_environment_dir }}/manifests/"
+    owner: "{{ puppet_code_owner }}"
+    group: "{{ puppet_code_group }}"
+    mode: "0640"
+    directory_mode: "0750"
+
+- name: Deploy Puppet modules
+  ansible.builtin.copy:
+    src: "{{ puppet_code_source }}/modules/"
+    dest: "{{ puppet_environment_dir }}/modules/"
+    owner: "{{ puppet_code_owner }}"
+    group: "{{ puppet_code_group }}"
+    mode: "0640"
+    directory_mode: "0750"
+
+- name: Deploy Puppet Hiera configuration
+  ansible.builtin.copy:
+    src: "{{ puppet_code_source }}/hiera.yaml"
+    dest: "{{ puppet_environment_dir }}/hiera.yaml"
+    owner: "{{ puppet_code_owner }}"
+    group: "{{ puppet_code_group }}"
+    mode: "0640"
+
+- name: Deploy Puppet Hiera data
+  ansible.builtin.copy:
+    src: "{{ puppet_code_source }}/hieradata/"
+    dest: "{{ puppet_environment_dir }}/hieradata/"
+    owner: "{{ puppet_code_owner }}"
+    group: "{{ puppet_code_group }}"
+    mode: "0640"
+    directory_mode: "0750"
+
+- name: Find Puppet manifests for syntax validation
+  ansible.builtin.find:
+    paths:
+      - "{{ puppet_environment_dir }}/manifests"
+      - "{{ puppet_environment_dir }}/modules"
+    patterns: "*.pp"
+    recurse: true
+    file_type: file
+  register: deployed_puppet_manifests
+
+- name: Ensure Puppet manifests were deployed
+  ansible.builtin.assert:
+    that:
+      - deployed_puppet_manifests.matched | int > 0
+    fail_msg: "No Puppet manifests were found after deployment."
+
+- name: Validate deployed Puppet manifest syntax
+  ansible.builtin.command:
+    argv:
+      - "{{ puppet_bin_dir | default('/usr/bin') }}/puppet"
+      - parser
+      - validate
+      - "{{ item.path }}"
+  loop: "{{ deployed_puppet_manifests.files }}"
+  changed_when: false
+
+- name: Confirm Puppet code deployment
+  ansible.builtin.debug:
+    msg: "Puppet code deployed and manifest syntax validated in {{ puppet_environment_dir }}."

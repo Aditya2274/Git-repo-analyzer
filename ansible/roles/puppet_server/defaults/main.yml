@@ -24,8 +24,8 @@ puppet_allow_jammy_fallback: false
 
 # Memory tuning per ADR 005 and AGENTS.md (t3.small: 2 GB RAM, 15 GB gp3)
 # Ubuntu Universe default is -Xms1g -Xmx1g; enforced and verified by jvm.yml.
-puppet_jvm_xms: "1g"
-puppet_jvm_xmx: "1g"
+puppet_jvm_xms: "512m"
+puppet_jvm_xmx: "768m"
 puppet_max_active_jrubies: 1
 
 # Puppet Server stable identity and networking
@@ -58,3 +58,10 @@ puppet_ca_allowed_agents:
   - "app-server"
   - "cicd-server"
 puppet_ca_require_all_allowed: true
+
+# Puppet environment code deployment
+puppet_environment_path: "{{ puppet_code_dir | default('/etc/puppet/code') }}/environments"
+puppet_environment_dir: "{{ puppet_environment_path }}/{{ puppet_environment | default('production') }}"
+puppet_code_source: "{{ role_path }}/../../../puppet"
+puppet_code_owner: puppet
+puppet_code_group: puppet

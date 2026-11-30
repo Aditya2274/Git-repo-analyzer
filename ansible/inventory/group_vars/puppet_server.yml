@@ -20,8 +20,8 @@ puppet_code_dir: "/etc/puppet/code"
 puppet_bin_dir: "/usr/bin"
 
 # Memory tuning per ADR 005 and AGENTS.md
-puppet_jvm_xms: "1g"
-puppet_jvm_xmx: "1g"
+puppet_jvm_xms: "512m"
+puppet_jvm_xmx: "768m"
 puppet_max_active_jrubies: 1
 
 # Puppet CA configuration

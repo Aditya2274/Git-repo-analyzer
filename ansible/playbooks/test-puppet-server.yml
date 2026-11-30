@@ -3,6 +3,6 @@
 - name: Test Puppet Server role syntax and structure
   hosts: puppet_server
   become: true
-  gather_facts: false
+  gather_facts: true
   roles:
     - puppet_server

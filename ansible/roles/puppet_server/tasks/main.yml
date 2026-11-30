@@ -16,6 +16,9 @@
 - name: Evaluate CA state and manage cryptographic initialization
   ansible.builtin.include_tasks: ca.yml
 
+- name: Deploy and validate repository Puppet code
+  ansible.builtin.include_tasks: deploy_code.yml
+
 - name: Flush pending Puppet Server handlers before service validation
   ansible.builtin.meta: flush_handlers
 

@@ -66,22 +66,24 @@ class jenkins::config (
     default => undef,
   }
 
-  if $manage_users and $manage_docker_group {
-    if ! defined(Group[$docker_group]) {
-      group { $docker_group:
-        ensure => present,
-      }
-    }
+  $jenkins_supplementary_groups = $manage_docker_group ? {
+    true    => [$docker_group],
+    default => [],
+  }
 
-    # ADR 007: Grant docker group membership strictly to the jenkins service user
-    # (recognized as root-equivalent on cicd-server; unrelated accounts excluded).
+  $jenkins_user_requires = $manage_docker_group ? {
+    true    => [Group[$docker_group]],
+    default => [],
+  }
+
+  if $manage_users {
     user { $jenkins_user:
       ensure     => present,
       gid        => $jenkins_group,
-      groups     => [$docker_group],
+      groups     => $jenkins_supplementary_groups,
       membership => 'minimum',
       managehome => false,
-      require    => Group[$docker_group],
+      require    => $jenkins_user_requires,
       notify     => $service_notify,
     }
   }

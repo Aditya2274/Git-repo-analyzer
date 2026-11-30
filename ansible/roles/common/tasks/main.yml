@@ -4,11 +4,11 @@
 - name: Handle APT locks and package cache
   ansible.builtin.import_tasks: apt.yml
 
-- name: Configure timezone and system clock synchronization
-  ansible.builtin.import_tasks: time.yml
-
 - name: Install essential baseline system utilities
   ansible.builtin.import_tasks: packages.yml
+
+- name: Configure timezone and system clock synchronization
+  ansible.builtin.import_tasks: time.yml
 
 - name: Configure private DNS hostname resolution via /etc/hosts
   ansible.builtin.import_tasks: hosts.yml

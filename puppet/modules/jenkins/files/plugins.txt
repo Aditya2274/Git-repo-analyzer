@@ -1,0 +1,6 @@
+workflow-aggregator:608.v67378e9d3db_1
+git:5.11.0
+ws-cleanup:0.49
+ansicolor:542.v03d235fee02d
+plain-credentials:199.v9f8e1f741799
+junit:1458.1460.vd53b_087eeb_2c

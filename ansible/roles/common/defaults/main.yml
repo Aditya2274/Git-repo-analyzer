@@ -16,5 +16,5 @@ common_packages:
   - htop
   - jq
   - software-properties-common
-  - systemd-timesyncd
+  - chrony
   - net-tools

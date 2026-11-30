@@ -26,7 +26,7 @@ TEST_TMP="$(mktemp -d /tmp/test_puppet_server_audit.XXXXXX)"
 trap 'rm -rf "${TEST_TMP}"' EXIT
 
 PASSED_COUNT=0
-TOTAL_COUNT=32
+TOTAL_COUNT=33
 
 echo "=============================================================================="
 echo "Running Isolated Fixture Test Suite: Checkpoint 4.3 (Puppet Server Role)"
@@ -120,33 +120,46 @@ echo "PASS (puppet_allow_jammy_fallback: false enforced and defaults/group_vars 
 PASSED_COUNT=$((PASSED_COUNT + 1))
 
 # ------------------------------------------------------------------------------
-# 4. JVM Configuration (-Xms1g -Xmx1g)
+# 4. JVM Configuration: Defaults, Inventory & Task Consistency
 # ------------------------------------------------------------------------------
-echo -n "[Test 4/${TOTAL_COUNT}] JVM heap memory tuning in /etc/default/puppetserver (-Xms1g -Xmx1g)... "
-MOCK_DEFAULT="${TEST_TMP}/puppetserver_default"
-cat <<'EOF' > "${MOCK_DEFAULT}"
-###########################################
-# Configuration for Puppet Server JVM
-###########################################
-JAVA_BIN="/usr/bin/java"
-JAVA_ARGS="-Xms2g -Xmx2g -Djruby.logger.class=com.puppetlabs.jruby_utils.jruby.Slf4jLogger"
-USER="puppet"
-GROUP="puppet"
-EOF
+echo -n "[Test 4/${TOTAL_COUNT}] JVM heap configuration consistency (512m/768m)... "
+python3 - "${ANSIBLE_DIR}" <<'PYTEST'
+import sys
+import yaml
+from pathlib import Path
 
-sed -i -E 's/-Xms[0-9]+[gGmMkK][[:space:]]+-Xmx[0-9]+[gGmMkK]/-Xms1g -Xmx1g/' "${MOCK_DEFAULT}"
+root = Path(sys.argv[1])
 
-if grep -q 'JAVA_ARGS="-Xms1g -Xmx1g ' "${MOCK_DEFAULT}"; then
-    echo "PASS (Tuned JVM heap from default 2g down to -Xms1g -Xmx1g)"
-    PASSED_COUNT=$((PASSED_COUNT + 1))
-else
-    echo "FAIL (JVM heap was not properly configured)"
-    exit 1
-fi
+defaults = yaml.safe_load(
+    (root / "roles/puppet_server/defaults/main.yml").read_text()
+)
+group_vars = yaml.safe_load(
+    (root / "inventory/group_vars/puppet_server.yml").read_text()
+)
+tasks = yaml.safe_load(
+    (root / "roles/puppet_server/tasks/jvm.yml").read_text()
+)
 
-# ------------------------------------------------------------------------------
+assert defaults["puppet_jvm_xms"] == "512m"
+assert defaults["puppet_jvm_xmx"] == "768m"
+assert group_vars["puppet_jvm_xms"] == "512m"
+assert group_vars["puppet_jvm_xmx"] == "768m"
+
+task_text = str(tasks)
+assert "puppet_jvm_xms | default('512m')" in task_text
+assert "puppet_jvm_xmx | default('768m')" in task_text
+
+print("PASS (Role defaults, inventory, replacement and validation agree)")
+PYTEST
+PASSED_COUNT=$((PASSED_COUNT + 1))
+
 # 5. Existing JVM Settings Preservation
 # ------------------------------------------------------------------------------
+MOCK_DEFAULT="${TEST_TMP}/puppetserver-default"
+cat <<'EOF' > "${MOCK_DEFAULT}"
+JAVA_ARGS="-Xms512m -Xmx768m -Djruby.logger.class=com.puppetlabs.jruby_utils.jruby.Slf4jLogger"
+EOF
+
 echo -n "[Test 5/${TOTAL_COUNT}] Existing JVM settings preservation during memory tuning... "
 if grep -q -- '-Djruby.logger.class=com.puppetlabs.jruby_utils.jruby.Slf4jLogger' "${MOCK_DEFAULT}"; then
     echo "PASS (Unrelated JVM flags and system properties preserved intact)"
@@ -953,6 +966,8 @@ with tempfile.TemporaryDirectory() as td:
         puppet_server_default_file: "{def_file}"
         puppet_server_conf_dir: "{conf_dir}"
         puppet_server_conf_file: "{conf_file}"
+        puppet_jvm_xms: "512m"
+        puppet_jvm_xmx: "768m"
       handlers:
         - name: restart puppetserver
           ansible.builtin.debug:
@@ -1023,7 +1038,7 @@ with tempfile.TemporaryDirectory() as td:
     r_dup_heap = run_pb()
     assert r_dup_heap.returncode != 0, 'Duplicate JAVA_ARGS lines must fail strict validation'
 
-    open(def_file, 'w').write('JAVA_ARGS="-Xms1g -Xmx1g -Djruby.logger.class=foo"\n')
+    open(def_file, 'w').write('JAVA_ARGS="-Xms512m -Xmx768m -Djruby.logger.class=foo"\n')
     open(conf_file, 'w').write('jruby-puppet: {\n    max-active-instances: 1\n}\n')
     r_idem = run_pb()
     assert r_idem.returncode == 0 and 'changed=0' in r_idem.stdout, r_idem.stdout + r_idem.stderr
@@ -1322,5 +1337,117 @@ echo "PASS (site.yml and test-puppet-server.yml passed ansible-playbook --syntax
 PASSED_COUNT=$((PASSED_COUNT + 1))
 
 echo "=============================================================================="
+
+# ------------------------------------------------------------------------------
+# 33. Behavioral: Puppet Code Deployment
+# ------------------------------------------------------------------------------
+echo -n "[Test 33/${TOTAL_COUNT}] Behavioral Puppet code deployment, validation, and idempotency... "
+python3 - "${ANSIBLE_DIR}" <<'PYTEST'
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import textwrap
+
+ansible_dir = pathlib.Path(sys.argv[1])
+task_file = ansible_dir / "roles/puppet_server/tasks/deploy_code.yml"
+
+assert task_file.is_file(), f"Deployment task missing: {task_file}"
+
+with tempfile.TemporaryDirectory(prefix="puppet-deploy-test-") as tmp:
+    root = pathlib.Path(tmp)
+    source = root / "source"
+    destination = root / "environments/production"
+
+    (source / "manifests").mkdir(parents=True)
+    (source / "modules/example/manifests").mkdir(parents=True)
+    (source / "hieradata").mkdir(parents=True)
+
+    (source / "manifests/site.pp").write_text(
+        'node default { notify { "deployment-test": } }\n'
+    )
+    (source / "modules/example/manifests/init.pp").write_text(
+        'class example { notify { "module-test": } }\n'
+    )
+    (source / "hiera.yaml").write_text(
+        '---\nversion: 5\ndefaults:\n'
+        '  datadir: hieradata\n'
+        '  data_hash: yaml_data\n'
+        'hierarchy:\n  - name: Common\n    path: common.yaml\n'
+    )
+    (source / "hieradata/common.yaml").write_text(
+        'deployment_test: true\n'
+    )
+
+    playbook = root / "deploy.yml"
+    playbook.write_text(textwrap.dedent(f"""\
+        ---
+        - name: Test Puppet code deployment
+          hosts: localhost
+          connection: local
+          gather_facts: false
+          become: false
+          vars:
+            puppet_code_source: "{source}"
+            puppet_environment_dir: "{destination}"
+            puppet_code_owner: "{os.getuid()}"
+            puppet_code_group: "{os.getgid()}"
+            puppet_bin_dir: "/usr/bin"
+          tasks:
+            - name: Run actual deployment tasks
+              ansible.builtin.include_tasks: "{task_file}"
+    """))
+
+    def run_deployment():
+        return subprocess.run(
+            ["ansible-playbook", "-i", "localhost,", str(playbook)],
+            capture_output=True,
+            text=True,
+        )
+
+    first = run_deployment()
+    assert first.returncode == 0, first.stdout + first.stderr
+
+    expected_files = [
+        "manifests/site.pp",
+        "modules/example/manifests/init.pp",
+        "hiera.yaml",
+        "hieradata/common.yaml",
+    ]
+
+    for relative in expected_files:
+        deployed = destination / relative
+        assert deployed.is_file(), f"Missing deployed file: {relative}"
+        assert deployed.read_bytes() == (source / relative).read_bytes(), (
+            f"Content mismatch: {relative}"
+        )
+
+    assert (destination / "manifests/site.pp").stat().st_mode & 0o777 == 0o640
+    assert (destination / "manifests").stat().st_mode & 0o777 == 0o750
+
+    second = run_deployment()
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert "changed=0" in second.stdout, second.stdout
+
+    # A missing required component must fail before deployment changes files.
+    (source / "hieradata/common.yaml").unlink()
+    missing = run_deployment()
+    assert missing.returncode != 0, "Missing required Hiera data was accepted."
+    assert (destination / "manifests/site.pp").is_file()
+
+    # Invalid Puppet syntax must be rejected.
+    (source / "hieradata/common.yaml").write_text("deployment_test: true\n")
+    (source / "manifests/site.pp").write_text(
+        "this is not valid Puppet syntax !!!\n"
+    )
+    invalid = run_deployment()
+    assert invalid.returncode != 0, "Invalid Puppet manifest was accepted."
+
+print("PASS: deployment, content integrity, permissions, missing component rejection, syntax rejection, and idempotency")
+PYTEST
+echo "PASS (Puppet code deployment behavior validated)"
+PASSED_COUNT=$((PASSED_COUNT + 1))
+
 echo "Fixture Test Results: ${PASSED_COUNT}/${TOTAL_COUNT} checks passed."
 echo "=============================================================================="

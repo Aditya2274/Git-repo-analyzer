@@ -92,7 +92,12 @@
 
 - name: "Step 3: Sign approved pending CSRs individually"
   ansible.builtin.command:
-    cmd: "{{ puppet_bin_dir | default('/usr/bin') }}/puppetserver ca sign --certname {{ item }}"
+    argv:
+      - "{{ puppet_bin_dir | default('/usr/bin') }}/puppetserver"
+      - ca
+      - sign
+      - --certname
+      - "{{ item }}"
   loop: "{{ puppet_ca_allowed_agents | default(['app-server', 'cicd-server']) }}"
   register: ca_sign_result
   when:

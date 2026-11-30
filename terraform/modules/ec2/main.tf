@@ -51,6 +51,17 @@ resource "aws_security_group" "app_monitoring_sg" {
   }
 }
 
+# Allow Jenkins on cicd-server to SSH into app-server for deployment (explicitly authorized)
+resource "aws_security_group_rule" "app_allow_ssh_from_cicd" {
+  type                     = "ingress"
+  description              = "SSH access from CI/CD server for Jenkins deployment"
+  from_port                = 22
+  to_port                  = 22
+  protocol                 = "tcp"
+  security_group_id        = aws_security_group.app_monitoring_sg.id
+  source_security_group_id = aws_security_group.cicd_analysis_sg.id
+}
+
 # 2. CI/CD & Analysis Server Security Group (EC2 3)
 resource "aws_security_group" "cicd_analysis_sg" {
   name        = "git-repo-analyzer-cicd-sg"
@@ -109,10 +120,10 @@ resource "aws_security_group" "puppet_server_sg" {
   }
 
   ingress {
-    description     = "Puppet master communication strictly from Application and CI/CD agents"
-    from_port       = 8140
-    to_port         = 8140
-    protocol        = "tcp"
+    description = "Puppet master communication strictly from Application and CI/CD agents"
+    from_port   = 8140
+    to_port     = 8140
+    protocol    = "tcp"
     security_groups = [
       aws_security_group.app_monitoring_sg.id,
       aws_security_group.cicd_analysis_sg.id

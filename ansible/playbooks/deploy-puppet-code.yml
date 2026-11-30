@@ -1,0 +1,12 @@
+---
+- name: Deploy repository Puppet code to Puppet Server
+  hosts: puppet_server
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+
+  tasks:
+    - name: Deploy and validate Puppet code
+      ansible.builtin.include_role:
+        name: puppet_server
+        tasks_from: deploy_code.yml
