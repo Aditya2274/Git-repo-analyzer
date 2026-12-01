@@ -145,6 +145,28 @@ with open('${PUPPET_DIR}/modules/nagios/templates/objects/commands.cfg.erb') as 
     cmds = f.read()
 assert \"-u '\$ARG2\$' -s '\$ARG3\$'\" in cmds, 'check_http_content must single-quote URI and match string for /bin/sh'
 assert 'check_swap -w \$ARG1\$ -c \$ARG2\$' in cmds, 'check_local_swap command must exist'
+
+# AGENTS.md section 10 coverage: memory on all three nodes, disk on remote nodes, Nagios self-check.
+import re
+blocks = re.findall(r'define service \{(.*?)\}', content, re.S)
+def svc(host, cmd):
+    return any(re.search(r'host_name\s+' + re.escape(host) + r'\s', b) and re.search(r'check_command\s+' + re.escape(cmd) + r'\s*$', b, re.M) for b in blocks)
+for host in ('puppet-server', 'cicd-server'):
+    assert svc(host, 'check_nrpe!check_disk'), f'{host} must monitor disk space via NRPE check_disk'
+    assert svc(host, 'check_nrpe!check_mem'), f'{host} must monitor memory via NRPE check_mem'
+assert svc('app-server', 'check_local_mem!300!150'), 'app-server must monitor MemAvailable (ADR 005: 300 MB)'
+assert svc('app-server', 'check_nagios_process'), 'app-server must monitor the Nagios Core process itself'
+assert '\$USER1\$/check_mem_available.sh -w \$ARG1\$ -c \$ARG2\$' in cmds, 'check_local_mem command must exist'
+assert '\$USER1\$/check_nagios -F /var/lib/nagios4/status.dat -e 5 -C /usr/sbin/nagios4' in cmds, 'check_nagios_process command must exist'
+
+# Web UI: Puppet's loopback vhost must be the only Nagios web config and the CGIs must execute.
+web = open('${PUPPET_DIR}/modules/nagios/manifests/web.pp').read()
+assert re.search(r\"file \{ '/etc/apache2/conf-enabled/nagios4-cgi\.conf':\s*ensure\s*=> absent\", web), 'distro nagios4-cgi.conf (DirectoryMatch IP grant overriding Require valid-user) must be disabled'
+assert re.search(r\"file \{ '/etc/apache2/mods-enabled/cgi\.load':\s*ensure\s*=> link,\s*target\s*=> '\.\./mods-available/cgi\.load'\", web), 'mod_cgi must be enabled so Nagios CGIs execute'
+for res in ('conf-enabled/nagios4-cgi.conf', 'mods-enabled/cgi.load'):
+    assert web.count(\"File['/etc/apache2/\" + res + \"']\") >= 3, f'{res} must feed configtest, ordering and the apache2 service requirements'
+vhost = open('${PUPPET_DIR}/modules/nagios/templates/apache_nagios.conf.erb').read()
+assert vhost.count('Require valid-user') == 3 and 'Require all granted' not in vhost and 'Require ip' not in vhost, 'vhost must require authentication on every Nagios directory'
 "
 echo "PASS (node-specific services accurately mapped to remote NRPE and local checks)"
 PASSED_COUNT=$((PASSED_COUNT + 1))

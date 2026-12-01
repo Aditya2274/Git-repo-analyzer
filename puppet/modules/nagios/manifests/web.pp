@@ -112,6 +112,31 @@ class nagios::web (
     notify  => Exec['apache2_configtest'],
   }
 
+  # Disable Ubuntu's packaged Nagios web configuration. Its <DirectoryMatch> grants access by source IP
+  # (loopback/private ranges) and Apache merges <DirectoryMatch> AFTER this vhost's <Directory> blocks,
+  # silently overriding 'Require valid-user'. The Puppet-managed vhost (sites-available/nagios.conf,
+  # bound to 127.0.0.1) is the single source of Nagios web configuration and authentication.
+  file { '/etc/apache2/conf-enabled/nagios4-cgi.conf':
+    ensure  => absent,
+    require => [
+      Package[$apache_package],
+      Exec['nagios_disable_policy_rc_d'],
+    ],
+    notify  => Exec['apache2_configtest'],
+  }
+
+  # Execute the Nagios CGIs (status, host and command pages). Without a CGI module Apache serves the
+  # CGI binaries as raw files. mpm_prefork (required by mod_php for the Nagios PHP pages) uses mod_cgi.
+  file { '/etc/apache2/mods-enabled/cgi.load':
+    ensure  => link,
+    target  => '../mods-available/cgi.load',
+    require => [
+      Package[$apache_package],
+      Exec['nagios_disable_policy_rc_d'],
+    ],
+    notify  => Exec['apache2_configtest'],
+  }
+
   # Manage authentication file metadata with strict permissions (0640, root:www-data).
   # Secrets are decoupled: authentication credentials are provisioned out-of-band via interactive htpasswd.
   # Omitting 'ensure' allows Puppet to manage ownership and mode on the file if it exists, without silently
@@ -135,6 +160,8 @@ class nagios::web (
     File['/etc/apache2/sites-available/nagios.conf'],
     File['/etc/apache2/sites-enabled/nagios.conf'],
     File['/etc/apache2/sites-enabled/000-default.conf'],
+    File['/etc/apache2/conf-enabled/nagios4-cgi.conf'],
+    File['/etc/apache2/mods-enabled/cgi.load'],
     File[$htpasswd_file],
   ]
 
@@ -144,6 +171,8 @@ class nagios::web (
     Class['nagios::objects'] -> File['/etc/apache2/ports.conf']
     Class['nagios::objects'] -> File['/etc/apache2/sites-available/nagios.conf']
     Class['nagios::objects'] -> File['/etc/apache2/sites-enabled/000-default.conf']
+    Class['nagios::objects'] -> File['/etc/apache2/conf-enabled/nagios4-cgi.conf']
+    Class['nagios::objects'] -> File['/etc/apache2/mods-enabled/cgi.load']
     Class['nagios::objects'] -> File[$htpasswd_file]
   }
 
@@ -191,6 +220,8 @@ class nagios::web (
     File['/etc/apache2/sites-available/nagios.conf'],
     File['/etc/apache2/sites-enabled/nagios.conf'],
     File['/etc/apache2/sites-enabled/000-default.conf'],
+    File['/etc/apache2/conf-enabled/nagios4-cgi.conf'],
+    File['/etc/apache2/mods-enabled/cgi.load'],
     File[$htpasswd_file],
     Exec['apache2_configtest'],
   ]

@@ -36,6 +36,8 @@ class nrpe::server (
     'check_disk'         => '/usr/lib/nagios/plugins/check_disk -w 20% -c 10% -p /',
     'check_zombie_procs' => '/usr/lib/nagios/plugins/check_procs -w 5 -c 10 -s Z',
     'check_total_procs'  => '/usr/lib/nagios/plugins/check_procs -w 150 -c 200',
+    # Memory (AGENTS.md section 10): MiB of MemAvailable, ADR 005 baseline >= 300 MB.
+    'check_mem'          => '/usr/lib/nagios/plugins/check_mem_available.sh -w 300 -c 150',
   }
 
   # Node-specific checks: assign check_puppetserver only to puppet-server,
@@ -119,6 +121,22 @@ class nrpe::server (
   # ----------------------------------------------------------------------------
   # 4. Custom Monitoring Check Scripts (Targeted Node Deployment)
   # ----------------------------------------------------------------------------
+  # Memory check script backing the baseline 'check_mem' command (all NRPE nodes).
+  if 'check_mem' in $effective_commands {
+    file { '/usr/lib/nagios/plugins/check_mem_available.sh':
+      ensure  => file,
+      owner   => 'root',
+      group   => 'root',
+      mode    => '0755',
+      source  => 'puppet:///modules/nrpe/check_mem_available.sh',
+      require => [
+        File['/usr/lib/nagios/plugins'],
+        Package[$plugin_packages],
+      ],
+      before  => Service[$service_name],
+    }
+  }
+
   if 'check_jenkins.sh' in $effective_plugins {
     file { '/usr/lib/nagios/plugins/check_jenkins.sh':
       ensure  => file,

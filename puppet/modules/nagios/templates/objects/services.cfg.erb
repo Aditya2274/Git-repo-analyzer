@@ -47,6 +47,20 @@ define service {
     check_command                   check_nrpe!check_puppetserver
 }
 
+define service {
+    use                             generic-service
+    host_name                       puppet-server
+    service_description             Root Filesystem Disk Space
+    check_command                   check_nrpe!check_disk
+}
+
+define service {
+    use                             generic-service
+    host_name                       puppet-server
+    service_description             Memory Available
+    check_command                   check_nrpe!check_mem
+}
+
 # ------------------------------------------------------------------------------
 # Services for cicd-server (EC2 3)
 # Strictly: NRPE Connectivity + Jenkins Service + Docker Service. Zero Puppetserver checks.
@@ -70,6 +84,20 @@ define service {
     host_name                       cicd-server
     service_description             Docker Service
     check_command                   check_nrpe!check_docker
+}
+
+define service {
+    use                             generic-service
+    host_name                       cicd-server
+    service_description             Root Filesystem Disk Space
+    check_command                   check_nrpe!check_disk
+}
+
+define service {
+    use                             generic-service
+    host_name                       cicd-server
+    service_description             Memory Available
+    check_command                   check_nrpe!check_mem
 }
 
 # ------------------------------------------------------------------------------
@@ -133,4 +161,18 @@ define service {
     host_name                       app-server
     service_description             Swap Usage (Memory Pressure)
     check_command                   check_local_swap!95%!80%
+}
+
+define service {
+    use                             generic-service
+    host_name                       app-server
+    service_description             Memory Available
+    check_command                   check_local_mem!300!150
+}
+
+define service {
+    use                             generic-service
+    host_name                       app-server
+    service_description             Nagios Core Process
+    check_command                   check_nagios_process
 }

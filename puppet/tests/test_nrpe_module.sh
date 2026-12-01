@@ -14,7 +14,7 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 PUPPET_DIR="${PROJECT_ROOT}/puppet"
 
 PASSED_COUNT=0
-TOTAL_COUNT=20
+TOTAL_COUNT=21
 
 echo "=============================================================================="
 echo "Running Test Suite: Checkpoint 5A.3 (NRPE Puppet Module)"
@@ -613,6 +613,62 @@ cfg_stopped = find_res(cat_stopped, 'File', '/etc/nagios/nrpe.cfg')
 assert cfg_stopped['parameters']['notify'] == 'Service[nagios-nrpe-server]'
 EOF
 echo "PASS (NRPE DAG edges complete and stopped-service configuration verified)"
+PASSED_COUNT=$((PASSED_COUNT + 1))
+
+# ------------------------------------------------------------------------------
+# 21. Memory check (AGENTS.md section 10): script behaviour, NRPE command, per-node deployment
+# ------------------------------------------------------------------------------
+echo -n "[Test 21/${TOTAL_COUNT}] Memory check: check_mem_available.sh states, NRPE check_mem, app-server local deployment... "
+MEM_SCRIPT="${PUPPET_DIR}/modules/nrpe/files/check_mem_available.sh"
+MEM_TMP="$(mktemp -d)"
+mem_case() { # kb_available expected_rc [args...]
+  local kb="$1" exp="$2"; shift 2
+  printf 'MemTotal:         931288 kB\nMemAvailable:   %s kB\n' "$kb" > "${MEM_TMP}/meminfo"
+  local rc=0; MEMINFO_FILE="${MEM_TMP}/meminfo" bash "$MEM_SCRIPT" "$@" > "${MEM_TMP}/out" || rc=$?
+  [[ "$rc" == "$exp" ]] || { echo "FAIL (MemAvailable=${kb}kB args=$* rc=${rc} expected ${exp}: $(cat "${MEM_TMP}/out"))"; rm -rf "$MEM_TMP"; exit 1; }
+}
+bash -n "$MEM_SCRIPT"
+[[ -x "$MEM_SCRIPT" ]] || { echo "FAIL (check_mem_available.sh not executable)"; exit 1; }
+mem_case 440000 0 -w 300 -c 150          # 429 MiB -> OK (live app-server range)
+mem_case 307200 0 -w 300 -c 150          # exactly 300 MiB -> OK
+mem_case 300000 1 -w 300 -c 150          # 292 MiB -> WARNING
+mem_case 100000 2 -w 300 -c 150          # 97 MiB  -> CRITICAL
+mem_case 440000 3 -w 150 -c 300          # crit >= warn -> UNKNOWN
+mem_case 440000 3 -w abc -c 150          # non-numeric -> UNKNOWN
+printf 'MemTotal: 931288 kB\n' > "${MEM_TMP}/meminfo"
+rc=0; MEMINFO_FILE="${MEM_TMP}/meminfo" bash "$MEM_SCRIPT" -w 300 -c 150 >/dev/null || rc=$?
+[[ "$rc" == 3 ]] || { echo "FAIL (missing MemAvailable must be UNKNOWN, got ${rc})"; exit 1; }
+grep -q '| mem_available=429MB;300;150;0;909' <(printf 'MemTotal: 931288 kB\nMemAvailable: 440000 kB\n' > "${MEM_TMP}/meminfo"; MEMINFO_FILE="${MEM_TMP}/meminfo" bash "$MEM_SCRIPT" -w 300 -c 150) \
+  || { echo "FAIL (performance data format)"; exit 1; }
+rm -rf "$MEM_TMP"
+export PUPPET_DIR
+python3 - << 'EOF'
+import json, os, re, subprocess
+puppet_dir = os.environ['PUPPET_DIR']
+def compile_catalog(node):
+    env = dict(os.environ)
+    res = subprocess.run(['puppet', 'catalog', 'find', node, '--terminus=compiler', '--certname', node,
+                          f'--modulepath={puppet_dir}/modules', f'--hiera_config={puppet_dir}/hiera.yaml',
+                          '--manifest', f'{puppet_dir}/manifests/site.pp', '--color=false', '--render-as=json'],
+                         capture_output=True, text=True, env=env)
+    assert res.returncode == 0, f'Catalog compile failed for {node}: {res.stderr[-600:]}'
+    return json.loads(res.stdout[res.stdout.index('{'):])
+def find(cat, t, title):
+    return next((r for r in cat['resources'] if r['type'] == t and r['title'] == title), None)
+script = '/usr/lib/nagios/plugins/check_mem_available.sh'
+for node in ('puppet-server', 'cicd-server'):
+    cat = compile_catalog(node)
+    f = find(cat, 'File', script)
+    assert f and f['parameters']['source'] == 'puppet:///modules/nrpe/check_mem_available.sh' and f['parameters']['mode'] == '0755', f'{node}: memory script not deployed'
+    cfg = find(cat, 'File', '/etc/nagios/nrpe.cfg')['parameters']['content']
+    assert re.search(r'^command\[check_mem\]=/usr/lib/nagios/plugins/check_mem_available\.sh -w 300 -c 150$', cfg, re.M), f'{node}: NRPE check_mem missing'
+    assert re.search(r'^command\[check_disk\]=', cfg, re.M), f'{node}: NRPE check_disk missing'
+app = compile_catalog('app-server')
+f = find(app, 'File', script)
+assert f and f['parameters']['source'] == 'puppet:///modules/nrpe/check_mem_available.sh', 'app-server: local memory script not deployed by nrpe::client'
+assert find(app, 'Package', 'nagios-nrpe-server') is None, 'app-server must never run the NRPE daemon'
+EOF
+echo "PASS (OK/WARNING/CRITICAL/UNKNOWN states + perfdata; check_mem & check_disk on puppet/cicd; local script on app-server without NRPE daemon)"
 PASSED_COUNT=$((PASSED_COUNT + 1))
 
 echo "=============================================================================="

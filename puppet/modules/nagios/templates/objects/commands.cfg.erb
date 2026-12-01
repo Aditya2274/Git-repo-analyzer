@@ -54,6 +54,18 @@ define command {
     command_line    $USER1$/check_swap -w $ARG1$ -c $ARG2$
 }
 
+# Memory available (MiB of MemAvailable; script deployed by nrpe::client on app-server).
+define command {
+    command_name    check_local_mem
+    command_line    $USER1$/check_mem_available.sh -w $ARG1$ -c $ARG2$
+}
+
+# Nagios Core self-check: daemon running and status file fresh (stock check_nagios plugin).
+define command {
+    command_name    check_nagios_process
+    command_line    $USER1$/check_nagios -F /var/lib/nagios4/status.dat -e 5 -C /usr/sbin/nagios4
+}
+
 # Contact notification commands (safe demonstration logging)
 define command {
     command_name    notify-host-by-email
