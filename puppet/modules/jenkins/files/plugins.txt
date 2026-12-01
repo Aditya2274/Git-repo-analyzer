@@ -4,3 +4,7 @@ ws-cleanup:0.49
 ansicolor:542.v03d235fee02d
 plain-credentials:199.v9f8e1f741799
 junit:1458.1460.vd53b_087eeb_2c
+# matrix-auth 3.3 (requires core 2.528.3; dependency ionicons-api via workflow-aggregator). Update-center SHA-256 (base64): uPepFvHeCHLUwWJkvPlgT9tbLaGCd2R0WUbHrF9hOUg= ; verified by the plugin manager on download.
+matrix-auth:3.3
+# cloudbees-folder: minimum version required by matrix-auth 3.3 (optional dependency; upgraded from 6.942 on 2026-12-01). SHA-256 (base64): eW8s5RafCclDdD8FZhZ1np9RmI1rgxQOxLNTzI1q86A=
+cloudbees-folder:6.1100.ve9eed61d16c4
