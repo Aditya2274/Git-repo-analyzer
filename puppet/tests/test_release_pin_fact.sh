@@ -138,8 +138,9 @@ try:
         time.sleep(0.02)
         return sha
 
-    def apply():
+    def apply(hiera_cfg=None):
         # NOTE: release_version / expected_sha256 deliberately NOT passed -> Automatic Parameter Lookup via Hiera.
+        hiera_cfg = hiera_cfg or f'{sandbox}/hiera/hiera.yaml'
         expr = (
             "class { 'application': manage_packages => false, manage_users => false, manage_ownership => false, "
             "manage_service => false, manage_ipv6 => false, nginx_bin => '/nonexistent-nginx-bin', "
@@ -153,7 +154,7 @@ try:
             f"cors_origin => 'http://127.0.0.1:{f_port}' }}"
         )
         return subprocess.run(['puppet', 'apply', '--detailed-exitcodes', f'--modulepath={PUPPET_DIR}/modules',
-                               '--certname', 'app-server', f'--hiera_config={sandbox}/hiera/hiera.yaml',
+                               '--certname', 'app-server', f'--hiera_config={hiera_cfg}',
                                f'--pluginfactdest={sandbox}/facts.d', '-e', expr], capture_output=True, text=True)
 
     def state():
@@ -321,6 +322,74 @@ try:
     s = state()
     check('R4 known-good protections intact (current & previous releases present, state references existing dirs)',
           all(os.path.isdir(os.path.join(releases, s[k]['releaseId'])) for k in ('currentKnownGood', 'previousKnownGood')))
+
+    # ---------------- L: live transition from the pre-C3 state + Jenkins build #10 reproduction ----------------
+    # Live app-server state written by the pre-C3 release_manager (legacy format: no backendRuntime /
+    # dockerSynced keys, previousKnownGood null, serviceSynced true) for the active release.
+    rm = os.path.join(PUPPET_DIR, 'modules/application/files/release_manager.py')
+    cur, cur_sha = state()['currentKnownGood']['releaseId'], state()['currentKnownGood']['archiveSha256']
+    legacy = {
+        "currentKnownGood": {"archiveSha256": cur_sha, "promotedAt": "2026-11-29T15:34:30.543641+00:00", "releaseId": cur},
+        "maintenance": {"active": False, "clearedAt": "2026-11-29T15:34:31.197993+00:00", "releaseId": cur},
+        "pendingActivation": {"archiveSha256": cur_sha, "promotedAt": "2026-11-29T15:34:30.543641+00:00", "releaseId": cur, "serviceSynced": True},
+        "previousKnownGood": None,
+    }
+    with open(state_path, 'w') as fh:
+        json.dump(legacy, fh, indent=2)
+    pin(cur, cur_sha)
+    gate = subprocess.run(['python3', rm, 'is-known-good', '--version', cur, '--expected-sha256', cur_sha,
+                           '--state-file', state_path, '--releases-dir', releases, '--current-link', f'{sandbox}/opt/current',
+                           '--backend-link', f'{sandbox}/opt/backend', '--frontend-link', f'{sandbox}/www/dist',
+                           '--maintenance-flag', maint, '--require-service-synced', '--deployment-mode', 'systemd',
+                           '--retain-releases', '3'], capture_output=True, text=True)
+    check('L1a legacy pre-C3 live state passes the systemd known-good + service-synced gate (no restart/re-activation)',
+          gate.returncode == 0, f"rc={gate.returncode} {gate.stderr[-300:]}")
+    before = snapshot(); r = apply(); after = snapshot()
+    check('L1b first convergence of the C3-C6 code on the legacy live state is a release no-op (rc=0, state untouched)',
+          r.returncode == 0 and before == after and active() == cur, f"rc={r.returncode} {r.stdout[-300:]} {r.stderr[-300:]}")
+
+    # Build #10 reproduction: server-side node Hiera still hardcodes the release (pre-C3 data), so the
+    # Jenkins-written pin is ignored -> Puppet reports success with no changes and nothing is activated.
+    D = 'b10-dddddddddddd'
+    sha_d = make_release(D)
+    static_dir = os.path.join(sandbox, 'static-hiera')
+    shutil.copytree(os.path.join(PUPPET_DIR, 'hieradata'), os.path.join(static_dir, 'hieradata'))
+    node = os.path.join(static_dir, 'hieradata/nodes/app-server.yaml')
+    text = open(node).read()
+    text = text.replace('"%{facts.gra_release_version}"', f"'{cur}'").replace('"%{facts.gra_release_sha256}"', f"'{cur_sha}'")
+    open(node, 'w').write(text)
+    with open(os.path.join(static_dir, 'hiera.yaml'), 'w') as fh:
+        fh.write(open(os.path.join(PUPPET_DIR, 'hiera.yaml')).read().replace('datadir: hieradata', f"datadir: {static_dir}/hieradata"))
+    pin(D, sha_d)
+    before = snapshot(); r = apply(hiera_cfg=os.path.join(static_dir, 'hiera.yaml')); after = snapshot()
+    check('L2 reproduces build #10: static server-side Hiera ignores the new pin (rc=0, no activation, currentKnownGood unchanged)',
+          r.returncode == 0 and before == after and active() == cur and not os.path.isdir(os.path.join(releases, D)),
+          f"rc={r.returncode} active={active()}")
+
+    # Guard: the repository's node Hiera must consume the pin (prevents re-introducing build #10's root cause).
+    repo_node = open(os.path.join(PUPPET_DIR, 'hieradata/nodes/app-server.yaml')).read()
+    check('L3 repository node Hiera binds release_version/expected_sha256/cors_origin to the release-pin facts (no static pin)',
+          'application::release_version: "%{facts.gra_release_version}"' in repo_node
+          and 'application::expected_sha256: "%{facts.gra_release_sha256}"' in repo_node
+          and 'application::cors_origin: "%{facts.gra_public_origin}"' in repo_node)
+
+    # With the delivered C3-C6 data the same pin activates the requested release and updates state correctly.
+    r = apply(); s = state()
+    check('L4 delivered code: new pin activates and promotes the requested release (rc=2)',
+          r.returncode == 2 and active() == D and s['currentKnownGood']['releaseId'] == D
+          and s['currentKnownGood']['archiveSha256'] == sha_d and not os.path.lexists(maint),
+          f"rc={r.returncode} active={active()} {r.stderr[-600:]}")
+    check('L5 release state after the transition: previousKnownGood = legacy current, pending = new release, maintenance cleared',
+          s.get('previousKnownGood', {}).get('releaseId') == cur and s['previousKnownGood'].get('archiveSha256') == cur_sha
+          and s['pendingActivation']['releaseId'] == D and s['pendingActivation'].get('backendRuntime') == 'systemd'
+          and s.get('maintenance', {}).get('active') is False and os.path.isdir(os.path.join(releases, cur)),
+          json.dumps(s)[:600])
+    r = apply()
+    check('L6 post-transition steady state idempotent (rc=0)', r.returncode == 0, f"rc={r.returncode}")
+    pin(cur, cur_sha); r = apply(); s = state()
+    check('L7 rollback to the legacy known-good release still works after the transition',
+          r.returncode == 2 and active() == cur and s['currentKnownGood']['releaseId'] == cur
+          and s['previousKnownGood']['releaseId'] == D and not os.path.lexists(maint), f"rc={r.returncode}")
 finally:
     for s_ in locals().get('servers', []):
         s_.shutdown()

@@ -190,8 +190,14 @@ fi
 
 # --- Test 8: Auto-discovery on unprovisioned Terraform state ---
 echo -n "[Test 8/8] Auto-discovery on unprovisioned Terraform state... "
+# Hermetic: stub 'terraform' so this case never reads the real (possibly provisioned) remote state,
+# never calls AWS, and never re-records live host keys in ansible/known_hosts.
+TF_STUB_DIR="${TEST_TMP}/tf_stub"
+mkdir -p "${TF_STUB_DIR}"
+printf '#!/usr/bin/env bash\necho "{}"\n' > "${TF_STUB_DIR}/terraform"
+chmod +x "${TF_STUB_DIR}/terraform"
 set +e
-OUT="$(bash "${VERIFY_SCRIPT}" 2>&1)"
+OUT="$(PATH="${TF_STUB_DIR}:${PATH}" bash "${VERIFY_SCRIPT}" 2>&1)"
 STATUS=$?
 set -e
 

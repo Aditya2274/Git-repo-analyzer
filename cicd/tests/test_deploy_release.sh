@@ -59,6 +59,7 @@ import json, os, re, sys
 sb = os.environ["SB"]; mode = sys.argv[1]
 facts = open(f"{sb}/facts.d/gra_release.yaml").read()
 rid = re.search(r'gra_release_version: "([^"]+)"', facts).group(1)
+open(f"{sb}/puppet_saw", "a").write(rid + "\n")   # pin observed by the agent at convergence time
 sha = re.search(r'gra_release_sha256: "([^"]+)"', facts).group(1)
 sp = f"{sb}/lib/release-state.json"
 state = json.load(open(sp)) if os.path.exists(sp) else {}
@@ -162,6 +163,8 @@ t "activate B with failing Puppet health gate -> exit 11, step=converge" 11 "ste
 ok "  ...maintenance left active (no traffic to an unverified release)" test -e "$GRA_MAINT_FLAG"
 t "rollback = activate captured PREV A -> verified, maintenance cleared" 0 "RESULT status=OK step=activate release=${A}" -- bash "$DEPLOY" activate "$A" "$SHA_A"
 ok "  ...maintenance flag removed and A served" bash -c "! test -e '$GRA_MAINT_FLAG' && [[ \$(cat '$SB/served_be') == '${A}' ]]"
+ok "  ...pin written BEFORE each convergence: agent saw ${B} during deploy, then ${A} during rollback" \
+  bash -c "[[ \"\$(tail -n 2 '$SB/puppet_saw' | tr '\n' ' ')\" == '${B} ${A} ' ]]"
 
 # Deploy B successfully, then roll back after a post-deploy verification failure (demo path)
 printf 'ok\nok\n' > "$SB/puppet_plan"
