@@ -80,3 +80,15 @@
       ansible.builtin.include_role:
         name: puppet_agent
         tasks_from: handover.yml
+
+# Post-handover: the supervised catalog run above installed Jenkins on cicd-server (Puppet
+# jenkins module). Pin app-server's verified host key for the Jenkins deployment pipeline.
+# Same play as playbooks/provision-jenkins-ssh-trust.yml (standalone re-runs); kept inline so
+# every play in this enrollment playbook enforces any_errors_fatal.
+- name: "Post-handover: Jenkins SSH host trust - pin app-server host key for the deployment pipeline (EC2 3)"
+  hosts: cicd
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  roles:
+    - jenkins_ssh_trust

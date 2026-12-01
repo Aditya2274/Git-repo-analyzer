@@ -1,0 +1,17 @@
+---
+# Jenkins pipeline SSH host trust for app-server (see defaults/main.yml for ownership).
+# Order: fail-safe preflight -> read & validate the trusted key on the controller ->
+#        write .ssh/gra_known_hosts -> verify the deployed pin. Nothing is written unless
+#        every validation before the deploy step passes.
+
+- name: Preflight - validate inputs and require the Puppet-installed Jenkins account
+  ansible.builtin.import_tasks: preflight.yml
+
+- name: Read and validate the trusted app-server host key
+  ansible.builtin.import_tasks: trusted_key.yml
+
+- name: Provision Jenkins .ssh directory and gra_known_hosts
+  ansible.builtin.import_tasks: deploy.yml
+
+- name: Verify the deployed host-key pin
+  ansible.builtin.import_tasks: verify.yml

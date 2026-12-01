@@ -1,0 +1,20 @@
+---
+- name: Ensure the Jenkins SSH directory exists (jenkins-owned, 0700)
+  ansible.builtin.file:
+    path: "{{ jenkins_ssh_trust_dir }}"
+    state: directory
+    owner: "{{ jenkins_ssh_trust_user }}"
+    group: "{{ jenkins_ssh_trust_group }}"
+    mode: "0700"
+
+- name: Install the pinned app-server host key for the Jenkins pipeline (0600)
+  ansible.builtin.copy:
+    dest: "{{ jenkins_ssh_trust_file }}"
+    content: |
+      # Managed by Ansible (role jenkins_ssh_trust). Do not edit by hand.
+      # Source: serial-console-verified ansible/known_hosts ({{ jenkins_ssh_trust_key_type }} {{ _jst_trusted_fingerprint }}).
+      {{ jenkins_ssh_trust_aliases | join(',') }} {{ jenkins_ssh_trust_key_type }} {{ _jst_trusted_key }}
+    owner: "{{ jenkins_ssh_trust_user }}"
+    group: "{{ jenkins_ssh_trust_group }}"
+    mode: "0600"
+    validate: ssh-keygen -l -f %s

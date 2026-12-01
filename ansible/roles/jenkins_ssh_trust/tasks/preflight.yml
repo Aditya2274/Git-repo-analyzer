@@ -1,0 +1,54 @@
+---
+- name: Validate role inputs (hostname aliases only, ed25519 only, absolute paths)
+  ansible.builtin.assert:
+    that:
+      - jenkins_ssh_trust_target_host is match('^[A-Za-z0-9][A-Za-z0-9.-]*$')
+      - jenkins_ssh_trust_target_host is not match('^[0-9.]+$')
+      - jenkins_ssh_trust_target_host in jenkins_ssh_trust_aliases
+      - jenkins_ssh_trust_aliases | length > 0
+      - jenkins_ssh_trust_aliases | reject('match', '^[A-Za-z0-9][A-Za-z0-9.-]*$') | list | length == 0
+      - jenkins_ssh_trust_aliases | select('match', '^[0-9.]+$') | list | length == 0
+      - jenkins_ssh_trust_key_type == 'ssh-ed25519'
+      - jenkins_ssh_trust_dir is match('^/')
+      - jenkins_ssh_trust_file | dirname == jenkins_ssh_trust_dir
+      - jenkins_ssh_trust_expected_fingerprint == '' or jenkins_ssh_trust_expected_fingerprint is match('^SHA256:[A-Za-z0-9+/]{43}$')
+    fail_msg: >-
+      jenkins_ssh_trust: invalid inputs. Aliases must be hostnames (never IP addresses) and
+      include the target host; key type must be ssh-ed25519; paths must be absolute with the
+      file directly inside the .ssh directory; an expected fingerprint must be 'SHA256:<43 chars>'.
+    quiet: true
+
+- name: Look up the Jenkins service account (created by the Puppet jenkins module)
+  ansible.builtin.getent:
+    database: passwd
+    key: "{{ jenkins_ssh_trust_user }}"
+    fail_key: false
+
+- name: Fail safely when Jenkins has not been installed by Puppet yet
+  ansible.builtin.assert:
+    that:
+      - (ansible_facts.getent_passwd | default({})).get(jenkins_ssh_trust_user) is not none
+      - (ansible_facts.getent_passwd | default({})).get(jenkins_ssh_trust_user) | length >= 5
+      - ansible_facts.getent_passwd[jenkins_ssh_trust_user][4] == jenkins_ssh_trust_home
+    fail_msg: >-
+      jenkins_ssh_trust: account '{{ jenkins_ssh_trust_user }}' with home '{{ jenkins_ssh_trust_home }}'
+      does not exist yet. Jenkins is installed by Puppet (puppet/modules/jenkins); run this role
+      only after the cicd-server Puppet catalog has been applied.
+    quiet: true
+
+- name: Inspect JENKINS_HOME (managed by Puppet; must already exist)
+  ansible.builtin.stat:
+    path: "{{ jenkins_ssh_trust_home }}"
+  register: _jst_home_stat
+
+- name: Require an existing JENKINS_HOME directory owned by the Jenkins account
+  ansible.builtin.assert:
+    that:
+      - _jst_home_stat.stat.exists
+      - _jst_home_stat.stat.isdir
+      - not _jst_home_stat.stat.islnk
+      - _jst_home_stat.stat.pw_name == jenkins_ssh_trust_user
+    fail_msg: >-
+      jenkins_ssh_trust: {{ jenkins_ssh_trust_home }} must be an existing directory owned by
+      {{ jenkins_ssh_trust_user }} (created by Puppet). Refusing to create it from Ansible.
+    quiet: true

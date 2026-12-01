@@ -1,0 +1,120 @@
+---
+# All reads of the trusted source happen on the Ansible controller (operator machine),
+# where ansible/known_hosts was populated by verify_ssh_host_keys.sh from the EC2 serial console.
+
+- name: Check the trusted known_hosts source on the controller
+  ansible.builtin.stat:
+    path: "{{ jenkins_ssh_trust_source_known_hosts }}"
+  delegate_to: localhost
+  become: false
+  register: _jst_source_stat
+
+- name: Require the trusted known_hosts source
+  ansible.builtin.assert:
+    that:
+      - _jst_source_stat.stat.exists
+      - _jst_source_stat.stat.isreg
+    fail_msg: >-
+      jenkins_ssh_trust: trusted source {{ jenkins_ssh_trust_source_known_hosts }} not found.
+      Run ansible/scripts/verify_ssh_host_keys.sh (serial-console verification) first.
+    quiet: true
+
+- name: Look up the trusted entries for {{ jenkins_ssh_trust_target_host }}
+  ansible.builtin.command:
+    argv:
+      - ssh-keygen
+      - -F
+      - "{{ jenkins_ssh_trust_target_host }}"
+      - -f
+      - "{{ jenkins_ssh_trust_source_known_hosts }}"
+  delegate_to: localhost
+  become: false
+  register: _jst_lookup
+  changed_when: false
+  failed_when: _jst_lookup.rc not in [0, 1]
+  check_mode: false
+
+- name: Select the trusted {{ jenkins_ssh_trust_key_type }} entry
+  ansible.builtin.set_fact:
+    _jst_trusted_lines: >-
+      {{ _jst_lookup.stdout_lines
+         | reject('match', '^\s*(#|$)')
+         | select('search', '^\S+\s+' ~ (jenkins_ssh_trust_key_type | regex_escape) ~ '\s+[A-Za-z0-9+/]+={0,2}(\s|$)')
+         | list }}
+
+- name: Require exactly one trusted {{ jenkins_ssh_trust_key_type }} key for {{ jenkins_ssh_trust_target_host }}
+  ansible.builtin.assert:
+    that:
+      - _jst_trusted_lines | length == 1
+    fail_msg: >-
+      jenkins_ssh_trust: expected exactly one {{ jenkins_ssh_trust_key_type }} entry for
+      '{{ jenkins_ssh_trust_target_host }}' in {{ jenkins_ssh_trust_source_known_hosts }}, found
+      {{ _jst_trusted_lines | length }}. Re-run verify_ssh_host_keys.sh; never add keys by hand.
+    quiet: true
+
+- name: Extract the trusted public key
+  ansible.builtin.set_fact:
+    _jst_trusted_key: "{{ (_jst_trusted_lines[0] | split)[2] }}"
+
+- name: Validate the trusted key encoding (ed25519 wire format)
+  ansible.builtin.assert:
+    that:
+      - _jst_trusted_key is match('^AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]+={0,2}$')
+    fail_msg: "jenkins_ssh_trust: trusted entry is not a well-formed ssh-ed25519 public key."
+    quiet: true
+
+- name: Compute the trusted key fingerprint
+  ansible.builtin.command:
+    argv: [ssh-keygen, -l, -f, "-"]
+    stdin: "{{ jenkins_ssh_trust_key_type }} {{ _jst_trusted_key }}"
+  delegate_to: localhost
+  become: false
+  register: _jst_fp_cmd
+  changed_when: false
+  check_mode: false
+
+- name: Record the trusted key fingerprint
+  ansible.builtin.set_fact:
+    _jst_trusted_fingerprint: "{{ (_jst_fp_cmd.stdout | split)[1] }}"
+
+- name: Validate the trusted fingerprint (and the optional operator-supplied pin)
+  ansible.builtin.assert:
+    that:
+      - (_jst_fp_cmd.stdout | split)[0] == '256'
+      - _jst_trusted_fingerprint is match('^SHA256:[A-Za-z0-9+/]{43}$')
+      - jenkins_ssh_trust_expected_fingerprint == '' or _jst_trusted_fingerprint == jenkins_ssh_trust_expected_fingerprint
+    fail_msg: >-
+      jenkins_ssh_trust: trusted key fingerprint {{ _jst_trusted_fingerprint | default('unknown') }}
+      does not match the expected {{ jenkins_ssh_trust_expected_fingerprint }}. Nothing was written.
+    success_msg: "Trusted {{ jenkins_ssh_trust_key_type }} key for {{ jenkins_ssh_trust_target_host }}: {{ _jst_trusted_fingerprint }}"
+
+- name: Scan the key {{ jenkins_ssh_trust_target_host }} presents to this host (private network)
+  ansible.builtin.command:
+    argv: "{{ jenkins_ssh_trust_keyscan_command }}"
+  register: _jst_keyscan
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: jenkins_ssh_trust_live_crosscheck | bool
+
+- name: Require the presented key to equal the trusted key (detects stale or substituted keys)
+  ansible.builtin.assert:
+    that:
+      - _jst_keyscan.rc == 0
+      - >-
+        _jst_keyscan.stdout_lines
+        | reject('match', '^\s*(#|$)')
+        | select('search', '\s' ~ (jenkins_ssh_trust_key_type | regex_escape) ~ '\s+' ~ (_jst_trusted_key | regex_escape) ~ '(\s|$)')
+        | list | length == 1
+      - >-
+        _jst_keyscan.stdout_lines
+        | reject('match', '^\s*(#|$)')
+        | select('search', '\s' ~ (jenkins_ssh_trust_key_type | regex_escape) ~ '\s')
+        | list | length == 1
+    fail_msg: >-
+      jenkins_ssh_trust: the {{ jenkins_ssh_trust_key_type }} key presented by
+      '{{ jenkins_ssh_trust_target_host }}' does not match the trusted key {{ _jst_trusted_fingerprint }}
+      (or the host did not answer). If app-server was re-provisioned, re-run verify_ssh_host_keys.sh;
+      otherwise investigate before trusting. Nothing was written.
+    quiet: true
+  when: jenkins_ssh_trust_live_crosscheck | bool

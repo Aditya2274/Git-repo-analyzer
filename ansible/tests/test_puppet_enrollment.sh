@@ -129,9 +129,9 @@ with open('${ANSIBLE_DIR}/roles/puppet_server/tasks/signing.yml', 'r') as f:
     tasks = yaml.safe_load(f)
 
 cmd_tasks = [t for t in tasks if 'ansible.builtin.command' in t]
-ca_list_tasks = [t for t in cmd_tasks if 'puppetserver ca list' in str(t['ansible.builtin.command'].get('cmd', ''))]
+ca_list_tasks = [t for t in cmd_tasks if 'puppetserver ca list' in (lambda c: c.get('cmd') or ' '.join(str(a) for a in c.get('argv', [])))(t['ansible.builtin.command'])]
 assert len(ca_list_tasks) >= 1, 'Must invoke puppetserver ca list'
-cmd = ca_list_tasks[0]['ansible.builtin.command']['cmd']
+cmd = (lambda c: c.get('cmd') or ' '.join(str(a) for a in c.get('argv', [])))(ca_list_tasks[0]['ansible.builtin.command'])
 assert '--all' in cmd, 'Must query --all'
 assert '--format json' in cmd, 'Must query with --format json'
 assert ca_list_tasks[0].get('changed_when') == False, 'Query task must be changed_when: false'
@@ -212,7 +212,7 @@ with open('${ANSIBLE_DIR}/roles/puppet_server/tasks/signing.yml', 'r') as f:
     tasks = yaml.safe_load(f)
 
 cmd_tasks = [t for t in tasks if 'ansible.builtin.command' in t]
-ca_list_task = [t for t in cmd_tasks if 'puppetserver ca list' in str(t['ansible.builtin.command'].get('cmd', ''))][0]
+ca_list_task = [t for t in cmd_tasks if 'puppetserver ca list' in (lambda c: c.get('cmd') or ' '.join(str(a) for a in c.get('argv', [])))(t['ansible.builtin.command'])][0]
 assert 'failed_when' in ca_list_task, 'Task must specify failed_when'
 assert '!= 0' in str(ca_list_task['failed_when']), 'Task must fail on non-zero exit code'
 "
@@ -261,11 +261,19 @@ import yaml
 with open('${ANSIBLE_DIR}/roles/puppet_server/tasks/signing.yml', 'r') as f:
     tasks = yaml.safe_load(f)
 
-sign_tasks = [t for t in tasks if 'puppetserver ca sign' in str(t.get('ansible.builtin.command', {}).get('cmd', ''))]
+def command_text(t):
+    # Supports both 'cmd' (string) and 'argv' (list) forms of ansible.builtin.command.
+    c = t.get('ansible.builtin.command', {})
+    if not isinstance(c, dict):
+        return str(c)
+    return c['cmd'] if 'cmd' in c else ' '.join(str(a) for a in c.get('argv', []))
+
+sign_tasks = [t for t in tasks if 'puppetserver ca sign' in command_text(t)]
 assert len(sign_tasks) >= 1, 'Must contain puppetserver ca sign task'
 st = sign_tasks[0]
-cmd = st['ansible.builtin.command']['cmd']
+cmd = command_text(st)
 assert '--certname' in cmd, 'Signing command must use --certname'
+assert '{{ item }}' in cmd, 'Signing command must sign exactly one loop item per invocation'
 assert 'loop' in st, 'Signing task must loop through allowlist'
 "
 echo "PASS (puppetserver ca sign --certname {{ item }} executed individually per approved node)"
@@ -273,6 +281,8 @@ PASSED_COUNT=$((PASSED_COUNT + 1))
 
 echo -n "[Test 13/45] Step 3 zero wildcard or bulk signing commands (--all prohibited)... "
 python3 -c "
+import yaml
+
 with open('${ANSIBLE_DIR}/roles/puppet_server/tasks/signing.yml', 'r') as f:
     content = f.read()
 
@@ -280,6 +290,17 @@ for line in content.splitlines():
     if 'puppetserver ca sign' in line:
         assert '--all' not in line, 'Signing command must NEVER use --all'
         assert '*' not in line, 'Signing command must NEVER use wildcard'
+
+# argv-form commands: inspect the assembled command, and fail if no sign command was found at all
+signs = 0
+for t in yaml.safe_load(content) or []:
+    c = t.get('ansible.builtin.command', {})
+    text = (c.get('cmd') or ' '.join(str(a) for a in c.get('argv', []))) if isinstance(c, dict) else str(c)
+    if 'puppetserver ca sign' in text or ('ca' in text.split() and 'sign' in text.split()):
+        signs += 1
+        assert '--all' not in text, 'Signing command must NEVER use --all'
+        assert '*' not in text, 'Signing command must NEVER use wildcard'
+assert signs >= 1, 'No CA signing command found: this check would otherwise pass vacuously'
 "
 echo "PASS (Verified zero --all or wildcard arguments in CA signing commands)"
 PASSED_COUNT=$((PASSED_COUNT + 1))
@@ -291,7 +312,7 @@ import yaml
 with open('${ANSIBLE_DIR}/roles/puppet_server/tasks/signing.yml', 'r') as f:
     tasks = yaml.safe_load(f)
 
-sign_task = [t for t in tasks if 'puppetserver ca sign' in str(t.get('ansible.builtin.command', {}).get('cmd', ''))][0]
+sign_task = [t for t in tasks if 'puppetserver ca sign' in (lambda c: c.get('cmd') or ' '.join(str(a) for a in c.get('argv', [])))(t.get('ansible.builtin.command', {}) or {})][0]
 when_conditions = str(sign_task.get('when', []))
 assert 'puppet_ca_signed_certs' in when_conditions, 'Signing task must check puppet_ca_signed_certs'
 assert 'not in' in when_conditions, 'Signing task must skip nodes already in puppet_ca_signed_certs'
@@ -342,9 +363,9 @@ import yaml
 with open('${ANSIBLE_DIR}/roles/puppet_agent/tasks/handover.yml', 'r') as f:
     tasks = yaml.safe_load(f)
 
-dl_tasks = [t for t in tasks if 'download_cert' in str(t.get('ansible.builtin.command', {}).get('cmd', ''))]
+dl_tasks = [t for t in tasks if 'download_cert' in (lambda c: c.get('cmd') or ' '.join(str(a) for a in c.get('argv', [])))(t.get('ansible.builtin.command', {}) or {})]
 assert len(dl_tasks) >= 1, 'Must invoke puppet ssl download_cert if cert not present'
-cmd = dl_tasks[0]['ansible.builtin.command']['cmd']
+cmd = (lambda c: c.get('cmd') or ' '.join(str(a) for a in c.get('argv', [])))(dl_tasks[0]['ansible.builtin.command'])
 assert 'puppet ssl download_cert' in cmd
 "
 echo "PASS (Executes puppet ssl download_cert if signed cert not yet on local disk)"
@@ -357,7 +378,7 @@ import yaml
 with open('${ANSIBLE_DIR}/roles/puppet_agent/tasks/handover.yml', 'r') as f:
     tasks = yaml.safe_load(f)
 
-verify_tasks = [t for t in tasks if 'puppet ssl verify' in str(t.get('ansible.builtin.command', {}).get('cmd', ''))]
+verify_tasks = [t for t in tasks if 'puppet ssl verify' in (lambda c: c.get('cmd') or ' '.join(str(a) for a in c.get('argv', [])))(t.get('ansible.builtin.command', {}) or {})]
 assert len(verify_tasks) >= 1, 'Must invoke puppet ssl verify'
 "
 echo "PASS (Executes /opt/puppetlabs/bin/puppet ssl verify)"
@@ -414,7 +435,7 @@ import yaml
 with open('${ANSIBLE_DIR}/roles/puppet_agent/tasks/handover.yml', 'r') as f:
     tasks = yaml.safe_load(f)
 
-cat_tasks = [t for t in tasks if 'puppet agent -t --detailed-exitcodes' in str(t.get('ansible.builtin.command', {}).get('cmd', ''))]
+cat_tasks = [t for t in tasks if 'puppet agent -t --detailed-exitcodes' in (lambda c: c.get('cmd') or ' '.join(str(a) for a in c.get('argv', [])))(t.get('ansible.builtin.command', {}) or {})]
 assert len(cat_tasks) >= 1, 'Must invoke puppet agent -t --detailed-exitcodes'
 ct = cat_tasks[0]
 assert ct.get('changed_when') == 'puppet_catalog_run.rc == 2', 'changed_when must be rc == 2'
@@ -430,8 +451,8 @@ import yaml
 with open('${ANSIBLE_DIR}/roles/puppet_agent/tasks/handover.yml', 'r') as f:
     tasks = yaml.safe_load(f)
 
-cat_task = [t for t in tasks if 'puppet agent -t --detailed-exitcodes' in str(t.get('ansible.builtin.command', {}).get('cmd', ''))][0]
-cmd = cat_task['ansible.builtin.command']['cmd']
+cat_task = [t for t in tasks if 'puppet agent -t --detailed-exitcodes' in (lambda c: c.get('cmd') or ' '.join(str(a) for a in c.get('argv', [])))(t.get('ansible.builtin.command', {}) or {})][0]
+cmd = (lambda c: c.get('cmd') or ' '.join(str(a) for a in c.get('argv', [])))(cat_task['ansible.builtin.command'])
 assert 'timeout' in cmd, 'Command must be wrapped in timeout'
 assert 'puppet_catalog_timeout' in cmd, 'Timeout must use puppet_catalog_timeout variable'
 
@@ -449,7 +470,7 @@ import yaml
 with open('${ANSIBLE_DIR}/roles/puppet_agent/tasks/handover.yml', 'r') as f:
     tasks = yaml.safe_load(f)
 
-cat_task = [t for t in tasks if 'puppet agent -t --detailed-exitcodes' in str(t.get('ansible.builtin.command', {}).get('cmd', ''))][0]
+cat_task = [t for t in tasks if 'puppet agent -t --detailed-exitcodes' in (lambda c: c.get('cmd') or ' '.join(str(a) for a in c.get('argv', [])))(t.get('ansible.builtin.command', {}) or {})][0]
 assert cat_task.get('register') == 'puppet_catalog_run', 'Result must be registered into puppet_catalog_run'
 "
 echo "PASS (Output preserved in puppet_catalog_run)"
@@ -612,8 +633,8 @@ with open('${ANSIBLE_DIR}/roles/puppet_agent/tasks/handover.yml', 'r') as f:
 
 # Find systemd task
 idx_svc = [i for i, t in enumerate(tasks) if 'ansible.builtin.systemd' in t][0]
-idx_cat = [i for i, t in enumerate(tasks) if 'puppet agent -t --detailed-exitcodes' in str(t.get('ansible.builtin.command', {}).get('cmd', ''))][0]
-idx_ver = [i for i, t in enumerate(tasks) if 'puppet ssl verify' in str(t.get('ansible.builtin.command', {}).get('cmd', ''))][0]
+idx_cat = [i for i, t in enumerate(tasks) if 'puppet agent -t --detailed-exitcodes' in (lambda c: c.get('cmd') or ' '.join(str(a) for a in c.get('argv', [])))(t.get('ansible.builtin.command', {}) or {})][0]
+idx_ver = [i for i, t in enumerate(tasks) if 'puppet ssl verify' in (lambda c: c.get('cmd') or ' '.join(str(a) for a in c.get('argv', [])))(t.get('ansible.builtin.command', {}) or {})][0]
 
 assert idx_ver < idx_cat < idx_svc, 'Order must be verify -> catalog -> service activation'
 "
@@ -649,7 +670,7 @@ import yaml
 with open('${ANSIBLE_DIR}/roles/puppet_agent/tasks/handover.yml', 'r') as f:
     tasks = yaml.safe_load(f)
 
-active_tasks = [t for t in tasks if 'systemctl is-active' in str(t.get('ansible.builtin.command', {}).get('cmd', ''))]
+active_tasks = [t for t in tasks if 'systemctl is-active' in (lambda c: c.get('cmd') or ' '.join(str(a) for a in c.get('argv', [])))(t.get('ansible.builtin.command', {}) or {})]
 assert len(active_tasks) >= 1, 'Must check systemctl is-active'
 at = active_tasks[0]
 assert 'failed_when' in at
@@ -665,7 +686,7 @@ import yaml
 with open('${ANSIBLE_DIR}/roles/puppet_agent/tasks/handover.yml', 'r') as f:
     tasks = yaml.safe_load(f)
 
-enabled_tasks = [t for t in tasks if 'systemctl is-enabled' in str(t.get('ansible.builtin.command', {}).get('cmd', ''))]
+enabled_tasks = [t for t in tasks if 'systemctl is-enabled' in (lambda c: c.get('cmd') or ' '.join(str(a) for a in c.get('argv', [])))(t.get('ansible.builtin.command', {}) or {})]
 assert len(enabled_tasks) >= 1, 'Must check systemctl is-enabled'
 et = enabled_tasks[0]
 assert 'failed_when' in et
@@ -691,15 +712,19 @@ PASSED_COUNT=$((PASSED_COUNT + 1))
 # ------------------------------------------------------------------------------
 # PLAYBOOK ORCHESTRATION & SYNTAX CHECKS
 # ------------------------------------------------------------------------------
-echo -n "[Test 42/45] Playbook structure: 3-play sequence in enroll-puppet-agents.yml... "
+echo -n "[Test 42/45] Playbook structure: enrollment sequence in enroll-puppet-agents.yml... "
 python3 -c "
 import yaml
 
 with open('${ANSIBLE_DIR}/playbooks/enroll-puppet-agents.yml', 'r') as f:
     plays = yaml.safe_load(f)
 
-assert len(plays) == 3, f'Expected 3 plays, got {len(plays)}'
-play1, play2, play3 = plays
+assert len(plays) == 5, f'Expected 5 plays, got {len(plays)}'
+play0, play1, play2, play3, play4 = plays
+
+# Play 0: deploy repository Puppet code to the Puppet Server
+assert play0['hosts'] == 'puppet_server'
+assert 'deploy_code.yml' in str(play0['tasks'])
 
 # Play 1: agents connectivity
 assert play1['hosts'] == 'puppet_agents'
@@ -712,8 +737,13 @@ assert 'signing.yml' in str(play2['tasks'])
 # Play 3: agents handover
 assert play3['hosts'] == 'puppet_agents'
 assert 'handover.yml' in str(play3['tasks'])
+
+# Play 4: post-handover Jenkins SSH host trust (requires the Puppet-installed Jenkins account)
+assert play4['hosts'] == 'cicd'
+assert play4['roles'] == ['jenkins_ssh_trust']
+assert play4['any_errors_fatal'] is True
 "
-echo "PASS (Play 1: agents connectivity -> Play 2: server signing -> Play 3: agents handover)"
+echo "PASS (Play 0: code deploy -> Play 1: agents connectivity -> Play 2: server signing -> Play 3: agents handover -> Jenkins SSH trust)"
 PASSED_COUNT=$((PASSED_COUNT + 1))
 
 echo -n "[Test 43/45] Host groups alignment with canonical inventory... "
@@ -785,7 +815,10 @@ import yaml
 with open('${ANSIBLE_DIR}/playbooks/enroll-puppet-agents.yml', 'r') as f:
     plays = yaml.safe_load(f)
 
-play1_tasks = plays[0]['tasks']
+# Select the agents connectivity play by content (the code-deploy play precedes it; Test 42 pins the order).
+conn_plays = [p for p in plays if p.get('hosts') == 'puppet_agents' and 'connectivity.yml' in str(p.get('tasks', ''))]
+assert len(conn_plays) == 1, f'Expected exactly one puppet_agents connectivity play, found {len(conn_plays)}'
+play1_tasks = conn_plays[0]['tasks']
 assert any('connectivity.yml' in str(t) for t in play1_tasks), 'Play 1 must run connectivity.yml'
 assert any('csr.yml' in str(t) for t in play1_tasks), 'Play 1 must invoke csr.yml for offline CSR recovery'
 

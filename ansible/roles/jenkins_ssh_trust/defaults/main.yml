@@ -1,0 +1,49 @@
+---
+# ==============================================================================
+# Role: jenkins_ssh_trust (cicd-server / EC2 3)
+# Purpose: Provision the Jenkins pipeline's pinned SSH host key for app-server
+#          (${JENKINS_HOME}/.ssh/gra_known_hosts, consumed by the root Jenkinsfile
+#          through GRA_KNOWN_HOSTS with StrictHostKeyChecking=yes).
+# Ownership: Puppet owns the Jenkins installation, user, service and JENKINS_HOME
+#            (puppet/modules/jenkins). This role owns ONLY the .ssh directory and the
+#            gra_known_hosts file below it. It must run AFTER Puppet has installed Jenkins.
+# Trust source: the operator's serial-console-verified ansible/known_hosts
+#               (ansible/scripts/verify_ssh_host_keys.sh). No key material is stored here.
+# ==============================================================================
+
+# Jenkins identity and paths (must match the Puppet jenkins module and the Jenkinsfile).
+jenkins_ssh_trust_user: jenkins
+jenkins_ssh_trust_group: jenkins
+jenkins_ssh_trust_home: /var/lib/jenkins
+jenkins_ssh_trust_dir: "{{ jenkins_ssh_trust_home }}/.ssh"
+jenkins_ssh_trust_file: "{{ jenkins_ssh_trust_dir }}/gra_known_hosts"
+
+# Host alias used by the Jenkinsfile (APP_SERVER_HOST) to look up the pinned key, plus
+# additional names written on the same line. Hostnames only: never public IP addresses,
+# which change with every Terraform apply.
+jenkins_ssh_trust_target_host: "{{ app_server_hostname }}"
+jenkins_ssh_trust_aliases:
+  - "{{ app_server_hostname }}"
+  - "{{ app_server_fqdn }}"
+
+# Only this key type is accepted from the trusted source (matches verify_ssh_host_keys.sh).
+jenkins_ssh_trust_key_type: ssh-ed25519
+
+# Trusted source on the Ansible controller (the inventory's project-scoped known_hosts).
+jenkins_ssh_trust_source_known_hosts: "{{ inventory_dir }}/../known_hosts"
+
+# Optional extra pin: when set (e.g. "SHA256:..." from the serial-console verification),
+# the trusted source key must match it exactly or the role fails before writing anything.
+jenkins_ssh_trust_expected_fingerprint: ""
+
+# Cross-check the trusted key against the key the target actually presents to the managed
+# host over the private network. Detects a stale ansible/known_hosts (e.g. app-server
+# recreated without re-running verify_ssh_host_keys.sh). A mismatch fails before writing.
+jenkins_ssh_trust_live_crosscheck: true
+jenkins_ssh_trust_keyscan_command:
+  - ssh-keyscan
+  - -T
+  - "5"
+  - -t
+  - ed25519
+  - "{{ jenkins_ssh_trust_target_host }}"

@@ -1,0 +1,26 @@
+---
+- name: Read back the deployed pin fingerprint
+  ansible.builtin.command:
+    argv: [ssh-keygen, -l, -f, "{{ jenkins_ssh_trust_file }}"]
+  register: _jst_deployed_fp
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Resolve the pin exactly as the Jenkinsfile preflight does (ssh-keygen -F <alias>)
+  ansible.builtin.command:
+    argv: [ssh-keygen, -F, "{{ jenkins_ssh_trust_target_host }}", -f, "{{ jenkins_ssh_trust_file }}"]
+  register: _jst_deployed_lookup
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Assert the deployed pin is exactly the trusted key
+  ansible.builtin.assert:
+    that:
+      - _jst_deployed_fp.stdout_lines | length == 1
+      - (_jst_deployed_fp.stdout | split)[1] == _jst_trusted_fingerprint
+      - _jst_deployed_lookup.rc == 0
+      - _jst_trusted_key in _jst_deployed_lookup.stdout
+    fail_msg: "jenkins_ssh_trust: deployed {{ jenkins_ssh_trust_file }} does not resolve to {{ _jst_trusted_fingerprint }}."
+    success_msg: "{{ jenkins_ssh_trust_file }} pins {{ jenkins_ssh_trust_target_host }} to {{ _jst_trusted_fingerprint }}"
+  when: not ansible_check_mode

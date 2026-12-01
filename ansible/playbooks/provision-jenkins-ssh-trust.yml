@@ -1,0 +1,20 @@
+---
+# ==============================================================================
+# Playbook: provision-jenkins-ssh-trust.yml
+# Purpose: Pin app-server's serial-console-verified ed25519 host key for the Jenkins
+#          deployment pipeline (${JENKINS_HOME}/.ssh/gra_known_hosts; Jenkinsfile
+#          GRA_KNOWN_HOSTS with StrictHostKeyChecking=yes).
+# When:    AFTER Puppet has installed Jenkins on cicd-server. The identical play runs as the
+#          final play of enroll-puppet-agents.yml (after the supervised catalog run); can be re-run
+#          standalone at any time (idempotent, e.g. after re-provisioning app-server and
+#          re-running ansible/scripts/verify_ssh_host_keys.sh).
+# Usage:   cd ansible && ansible-playbook playbooks/provision-jenkins-ssh-trust.yml
+# ==============================================================================
+- name: "Jenkins SSH host trust - pin app-server host key for the deployment pipeline (EC2 3)"
+  hosts: cicd
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+
+  roles:
+    - jenkins_ssh_trust
