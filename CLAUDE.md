@@ -399,6 +399,11 @@ The exact Puppet CLI exit-code contract still requires appropriate verification.
 
 # 8. Critical Outstanding Engineering Issues
 
+> **Status (2026-12-01):** Issues 1–5 below are resolved in `1a5e0ce` (ADR 013) and the deployment and
+> controlled rollback were demonstrated live (Jenkins builds #11 and #12; see README "Deployment
+> Status"). The text below is kept as the historical problem statement. Current open items are listed
+> in README "Known Limitations" and the latest `project_docs/WORK_LOG.md` entry.
+
 These are the most important unfinished items.
 
 Do not describe the project as deployment-ready until they are resolved and tested.

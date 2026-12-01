@@ -323,7 +323,7 @@ Backend requirements:
 - Validate public GitHub repository URLs using strict Zod schemas and standard URL parsing.
 - Enforce SSRF protection and prevent arbitrary command execution.
 - Abstract Jenkins integration behind an `IJenkinsClient` interface with a `MockJenkinsClient` for development and testing.
-- Store Jenkins credentials in environment variables (`/etc/git-repo-analyzer/backend.env`).
+- Store Jenkins credentials in environment variables loaded by systemd from a separate, out-of-band provisioned token file (`/etc/git-repo-analyzer/jenkins-api-token.env`, `root:gitrepo`, `0640`); never in Puppet-managed `backend.env`, Puppet manifests, Hiera, Git, command-line arguments or logs.
 - Trigger parameterized Jenkins jobs over the private network.
 - Track queue IDs and resolve build numbers asynchronously.
 - Poll Jenkins status and ingest archived artifacts upon completion.
@@ -455,7 +455,7 @@ Responsibilities:
 
 ### nrpe
 
-Target: EC2 3 only.
+Target: EC2 1 and EC2 3 (never EC2 2; implemented by the Puppet `nrpe::server` class, see section 10).
 
 Responsibilities:
 
@@ -679,16 +679,16 @@ Only EC2 2 is permitted to connect to NRPE on EC2 1 and EC2 3.
 
 ## Implementation Status Distinction
 
-Important: Nagios and NRPE are approved designs scheduled for subsequent deployment, not currently running services.
+Status as of 2026-12-01 (live fleet audited read-only):
 
 | Component | Current Status |
 |---|---|
 | Terraform SG rules for NRPE (TCP 5666) | Implemented and validated |
-| Nagios Core | Planned; not installed |
-| NRPE daemon and plugins | Planned; not installed |
-| Apache loopback configuration (`127.0.0.1:8080`) | Planned; not installed |
-| HTTP Basic Authentication | Planned; not configured |
-| SSH tunnel access | Design documented; not tested |
+| Nagios Core | Installed and running on EC2 2 (Puppet `nagios`); `check_nrpe` reaches EC2 1 and EC2 3 |
+| NRPE daemon and plugins | Installed and running on EC2 1 and EC2 3 (`nagios-nrpe-server`, TCP 5666) |
+| Apache loopback configuration (`127.0.0.1:8080`) | Installed; bound to `127.0.0.1:8080` only |
+| HTTP Basic Authentication | Configured in the Puppet vhost; live enforcement pending (distro `nagios4-cgi.conf` override and missing `htpasswd.users`; repository fix awaiting rollout) |
+| SSH tunnel access | Tunnel reaches `127.0.0.1:8080`; full UI verification pending the authentication/CGI fix |
 
 ## Accepted limitation
 
@@ -758,7 +758,7 @@ Provision three EC2 instances:
 2. Application Server.
 3. CI/CD Server.
 
-Implementation Status: Complete and validated in commit `3dc78707a0329774152137fac6a225970793ef3d` on branch `feat/terraform-infrastructure`. Live deployment operates strictly on demand; `terraform apply` has **NOT** been run.
+Implementation Status: Complete and validated in commit `3dc78707a0329774152137fac6a225970793ef3d` on branch `feat/terraform-infrastructure`. Live deployment operates strictly on demand. The fleet was provisioned with `terraform apply` under operator Boundary B approval and the end-to-end deployment was demonstrated on 2026-11-30 (README "Deployment Status").
 
 ## Instance sizing & Lifecycle Strategy
 
@@ -839,7 +839,7 @@ Do not attempt to implement the entire project in one operation.
 - Defined three dedicated EC2 instances and directional security groups under the on-demand lifecycle model (ADR 011).
 - Outbound internet access via Public IPv4; ingress strictly locked (ports 8140, 8080, 5666 restricted to peer security groups; SSH port 22 to operator CIDR; public 80/443 on Application Server only).
 - Verified and validated with `terraform fmt -check`, `terraform validate`, and `git diff --check`. Committed in `3dc78707a0329774152137fac6a225970793ef3d` on branch `feat/terraform-infrastructure`.
-- `terraform apply` has **NOT** been executed; zero live AWS resources have been provisioned or mutated. Live provisioning operates strictly on demand under ADR 010.
+- At Phase 3 completion, `terraform apply` had **NOT** been executed; zero live AWS resources have been provisioned or mutated. Live provisioning operates strictly on demand under ADR 010. (Superseded: the fleet was later provisioned under Boundary B approval; see section 12.)
 
 ## Phase 4 — Ansible Bootstrap & Puppet Master/Agent Setup (Next Phase)
 - Configure canonical inventory groups in `ansible/inventory/hosts.ini`: `[puppet_server]`, `[application]`, `[cicd]`, `[puppet_agents:children]`.

@@ -69,6 +69,7 @@ flowchart LR
     Jenkins -->|"docker run (--memory=768m,<br/>--cpus=1.5, --pids-limit=100)"| Container["Ephemeral Analyzer Container<br/>(analyze2.sh + ai/*)"]
     Container -->|"reports/metrics.json,<br/>summary.md, charts/*.png"| Jenkins
     Api -->|"Poll & fetch artifacts (TCP 8080)"| Jenkins
+    Jenkins -->|"SSH 22 (pinned host key): stage release,<br/>write release-pin fact, request Puppet run, verify"| Nginx
 
     Op["Operator Workstation"] -->|"SSH 22 (/32 CIDR)<br/>Ansible & stage_release.sh"| EC2["EC2 1, 2, 3"]
     Op -->|"SSH Tunnel 22 -> 127.0.0.1:8080"| Nagios["EC2 2: Nagios Core<br/>(Apache loopback :8080)"]
@@ -80,7 +81,7 @@ flowchart LR
 
 ### Continuous Integration (GitHub Actions)
 
-Defined in [`.github/workflows/docker-ci.yml`](.github/workflows/docker-ci.yml) and triggered on pushes to `main` or `feat/deterministic-metrics` (plus manual `workflow_dispatch`), GitHub Actions runs a single sequential `build-and-push` job (`ubuntu-latest`, 20-minute timeout):
+Defined in [`.github/workflows/docker-ci.yml`](.github/workflows/docker-ci.yml) and triggered on pushes to `main`, `feat/deterministic-metrics` or `integration/release-v67` (plus manual `workflow_dispatch`), GitHub Actions runs a single sequential `build-and-push` job (`ubuntu-latest`, 20-minute timeout):
 
 1. **Checkout Source**: Uses `actions/checkout@v4` with `fetch-depth: 0` so full Git history is available for analyzer self-validation.
 2. **Version Tagging**: Generates `VERSION=1.0.${{ github.run_number }}`.
@@ -93,7 +94,7 @@ Defined in [`.github/workflows/docker-ci.yml`](.github/workflows/docker-ci.yml) 
 
 Jenkins runs on EC2 3 (`cicd-server`) and is managed by Puppet module [`puppet/modules/jenkins/`](puppet/modules/jenkins/manifests/init.pp) (Java 21 `openjdk-21-jre-headless`, Jenkins LTS `2.580.3` baseline, `-Xms384m -Xmx512m`, 1 built-in executor, inbound TCP/JNLP agent port disabled `-1`, `DefaultCrumbIssuer(true)` CSRF protection, `setAllowAnonymousRead(false)`).
 
-The declarative [`Jenkinsfile`](Jenkinsfile) implements the parameterized repository analysis pipeline (`REPO_URL`, 15-minute global timeout, concurrent builds disabled):
+The declarative [`Jenkinsfile.analyzer`](Jenkinsfile.analyzer) implements the parameterized repository analysis pipeline (`REPO_URL`, 15-minute global timeout, concurrent builds disabled):
 
 1. **Validate Parameters & Storage**: Enforces `^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(\.git)?$` and checks for at least 5 GB (`5242880` KB) free workspace disk space.
 2. **Pull Latest Analyzer Image**: Pulls `adityaashok2274/git-repo-analyzer:latest` from Docker Hub.
@@ -101,7 +102,17 @@ The declarative [`Jenkinsfile`](Jenkinsfile) implements the parameterized reposi
 4. **Run Git Repository Analyzer**: 10-minute timeout; mounts `$WORKSPACE/target-repo:/repo` into an isolated container (`--rm`, `--user "$(id -u):$(id -g)"`, `--memory=768m`, `--cpus=1.5`, `--pids-limit=100`, no `/var/run/docker.sock` mount, no Jenkins credentials, no `GROQ_API_KEY`). Uses the analyzer's deterministic static Markdown fallback.
 5. **Archive Reports & Cleanup**: Archives `target-repo/reports/**/*` with fingerprinting (`allowEmptyArchive: false`), then stops/removes the named container, deletes `target-repo`, and runs `cleanWs` in `post`.
 
-> **Note on Release Pipeline Scope:** Application release packaging ([`scripts/package_release.sh`](scripts/package_release.sh)) and transactional SSH staging ([`scripts/stage_release.sh`](scripts/stage_release.sh)) are implemented as standalone operator/CI CLI tools integrated with Puppet's `application::release` subsystem rather than as a second Jenkinsfile job.
+The root [`Jenkinsfile`](Jenkinsfile) is the **application deployment pipeline** (ADR 013; job `git-repo-analyzer`, operator-triggered "Build with Parameters" after a push to `integration/release-v67`):
+
+1. **Checkout** GitHub `integration/release-v67`, record the exact commit (optional `EXPECTED_COMMIT` guard), validate the required `PUBLIC_ORIGIN` parameter; `RELEASE_ID = b<build>-<sha12>`.
+2. **Backend and frontend build/test** in Node.js 24 containers on `cicd-server` (sequential, within the 2 GB budget).
+3. **Package** the immutable release with [`scripts/package_release.sh`](scripts/package_release.sh) and verify `release-manifest.json` (`releaseId`, `gitCommit`, Node 24) and the SHA-256 sidecar.
+4. **Backend image build and smoke test on `cicd-server` only** (Docker never runs the application on `app-server`).
+5. **Capture** the previous known-good release from `release-state.json`, then **stage** the archive with [`scripts/stage_release.sh`](scripts/stage_release.sh) over SSH with a pinned host key (`/var/lib/jenkins/.ssh/gra_known_hosts`, provisioned by the Ansible role `jenkins_ssh_trust`).
+6. **Activate** with [`scripts/deploy_release.sh`](scripts/deploy_release.sh): write the Jenkins-owned fact `/etc/puppetlabs/facter/facts.d/gra_release.yaml` (`gra_release_version`, `gra_release_sha256`, `gra_public_origin`), request bounded Puppet convergence ([`scripts/request_puppet_convergence.sh`](scripts/request_puppet_convergence.sh): `sudo -n`, `--detailed-exitcodes`), then verify release state, maintenance flag, NGINX upstream `127.0.0.1:3000`, the systemd backend and frontend/API `releaseId` parity.
+7. **Rollback**: any failure after activation started re-activates the captured previous known-good release through the same verified path. `DEMO_INJECT_FAILURE=verify` deploys and verifies for real, then fails deliberately to demonstrate it.
+
+Puppet remains the only owner of release activation, the frontend and NGINX; Jenkins never writes Puppet-managed files.
 
 ### Release Engineering
 
@@ -114,9 +125,9 @@ Application releases for the React frontend and Express backend follow a transac
 5. **Transactional SSH Staging**: [`scripts/stage_release.sh`](scripts/stage_release.sh) delegates to [`scripts/release-v67/staging_tx.sh`](scripts/release-v67/staging_tx.sh), streaming `<VERSION>.tar.gz` exclusively over **SSH `stdin`** (zero `scp`) to an encoded, SHA-256–verified Python bootstrap on `app-server` while holding a per-version non-blocking kernel `flock` lock (`.gra-tx-<VERSION>.flock`) inside `/var/cache/git-repo-analyzer/staging`.
 6. **Verify Remote Byte Count & SHA-256**: Remote execution reads exact `EXP_BYTES` (`head -c`), rejects truncated or trailing-byte streams, verifies `sha256sum` against `EXP_SHA`, and writes `0640` artifacts.
 7. **Transactional Promotion & Journaling**: Records `manifest.env`, `tx_phase`, and per-artifact journals (`journal.ARCHIVE`, `journal.SIDECAR`); with `--overwrite`, backs up baseline files before atomic `mv -f -T` promotion, verifies post-promotion checksums, and retires transaction metadata with `AUTH_TAG` verification.
-8. **Activate Release Through Puppet**: Puppet (`application::release` + [`release_manager.py`](puppet/modules/application/files/release_manager.py)) verifies `.sha256` sidecars and Hiera `application::expected_sha256`, extracts the bundle safely (`O_NOFOLLOW`, symlink/hardlink/device-node rejection), stamps `<meta name="app-release-id">`, activates NGINX `503 MAINTENANCE` mode via `maintenance.flag`, atomically switches `/opt/git-repo-analyzer/current -> /opt/git-repo-analyzer/releases/<VERSION>`, and restarts `git-repo-analyzer-backend.service`.
+8. **Activate Release Through Puppet**: The release is selected by the Jenkins-owned release-pin fact consumed through Hiera (`application::release_version` / `application::expected_sha256`). Puppet (`application::release` + [`release_manager.py`](puppet/modules/application/files/release_manager.py)) verifies `.sha256` sidecars and Hiera `application::expected_sha256`, extracts the bundle safely (`O_NOFOLLOW`, symlink/hardlink/device-node rejection), stamps `<meta name="app-release-id">`, activates NGINX `503 MAINTENANCE` mode via `maintenance.flag`, atomically switches `/opt/git-repo-analyzer/current -> /opt/git-repo-analyzer/releases/<VERSION>`, and restarts `git-repo-analyzer-backend.service`.
 9. **Backend & Frontend Health Checks**: [`health_check.py`](puppet/modules/application/files/health_check.py) probes `http://127.0.0.1:3000/api/health` and the internal loopback NGINX verification server (`127.0.0.1:8081`) to confirm `status: UP` and identical `releaseId` / `X-App-Release` and `<meta name="app-release-id">` values before promoting `previousKnownGood`, removing `maintenance.flag`, and pruning old releases (retaining 3 by default).
-10. **Automatic Rollback**: Staging failures during `--overwrite` automatically restore baseline backups (`TX_ROLLED_BACK_VERIFIED`); Puppet activation or health-gate failures trigger `--revert-on-fail`, restoring the prior known-good `current` symlink and restarting services.
+10. **Automatic Rollback**: Staging failures during `--overwrite` automatically restore baseline backups (`TX_ROLLED_BACK_VERIFIED`); Puppet activation or health-gate failures trigger `--revert-on-fail`, restoring the prior known-good `current` symlink and restarting services; the Jenkins deployment pipeline additionally re-pins and verifies the previous known-good release on any post-activation failure.
 11. **Transaction Recovery**: Interrupted or `TX_RECOVERY_REQUIRED` staging transactions can be explicitly recovered via `scripts/stage_release.sh --recover --version <VERSION> --tx-token <TOKEN>` (and packaging transactions via `--recover` in `packaging_tx.sh`), validated by `TX_ID` binding and cryptographic `AUTH_TAG`.
 
 ### AWS Infrastructure & Networking
@@ -144,13 +155,13 @@ All three instances launch in Default VPC public subnets (`associate_public_ip_a
 Monitoring is implemented exclusively with **Nagios Core** and **NRPE** via [`puppet/modules/nagios/`](puppet/modules/nagios/manifests/init.pp) and [`puppet/modules/nrpe/`](puppet/modules/nrpe/manifests/init.pp):
 
 - **Nagios Core (`app-server`, EC2 2)**:
-  - Monitors local `app-server` disk space (`/`), CPU load, running processes, and NGINX port `80` (`check_http_port!80`).
+  - Monitors local `app-server` disk space (`/`), CPU load, running processes, memory (`MemAvailable`, ADR 005: warning < 300 MiB, critical < 150 MiB), swap usage as an additional memory-pressure signal, the Nagios Core process itself (`check_nagios`), NGINX port `80` (`check_http_port!80`), backend API health through NGINX and directly on the systemd backend (`/api/health` must contain `"status":"UP"` on ports `80` and `3000`), and the frontend release page (`app-release-id`).
   - Polls remote nodes over TCP `5666` (`check_nrpe`, `dont_blame_nrpe=0`, zero arbitrary arguments):
-    - `puppet-server` (EC2 1): `NRPE Connectivity` (`check_load`), `Puppet Server Service` (`check_puppetserver.sh`).
-    - `cicd-server` (EC2 3): `NRPE Connectivity` (`check_load`), `Jenkins Service` (`check_jenkins.sh`), `Docker Service` (`check_docker.sh`).
-  - Served by Apache (`apache2`) bound strictly to `127.0.0.1:8080` with HTTP Basic Auth (`/etc/nagios4/htpasswd.users`, `root:www-data`, `0640`). NGINX never proxies `/nagios`. Operators access the UI exclusively over an encrypted SSH tunnel (`ssh -L 8080:127.0.0.1:8080`).
+    - `puppet-server` (EC2 1): `NRPE Connectivity` (`check_load`), `Puppet Server Service` (`check_puppetserver.sh`: systemd state + port `8140` status API), `Root Filesystem Disk Space` (`check_disk`), `Memory Available` (`check_mem`).
+    - `cicd-server` (EC2 3): `NRPE Connectivity` (`check_load`; also proves the NRPE daemon is up), `Jenkins Service` (`check_jenkins.sh`), `Docker Service` (`check_docker.sh`), `Root Filesystem Disk Space` (`check_disk`), `Memory Available` (`check_mem`).
+  - Served by Apache (`apache2`) bound strictly to `127.0.0.1:8080` with HTTP Basic Auth (`/etc/nagios4/htpasswd.users`, `root:www-data`, `0640`, provisioned out-of-band with `htpasswd`). Puppet disables Ubuntu's packaged `conf-enabled/nagios4-cgi.conf` (its IP-based `<DirectoryMatch>` would override `Require valid-user`) and enables `mod_cgi` so the Nagios CGIs execute.
 - **NRPE (`puppet-server` & `cicd-server`)**:
-  - `nagios-nrpe-server` listens on TCP `5666` with `allowed_hosts` restricted to loopback and `app-server`, exposing baseline system checks (`check_users`, `check_load`, `check_disk`, `check_zombie_procs`, `check_total_procs`) plus node-targeted service scripts.
+  - `nagios-nrpe-server` listens on TCP `5666` with `allowed_hosts` restricted to loopback and `app-server`, exposing baseline system checks (`check_users`, `check_load`, `check_disk`, `check_mem`, `check_zombie_procs`, `check_total_procs`) plus node-targeted service scripts. The `check_mem_available.sh` script is also deployed on `app-server` (by `nrpe::client`) for the local memory check; app-server never runs the NRPE daemon.
 
 ---
 
@@ -418,7 +429,7 @@ npm --prefix frontend run dev
 | `JENKINS_MOCK_MODE`          | `true`                                        | `true` uses `MockJenkinsClient`; `false` uses `LiveJenkinsClient`                                       |
 | `JENKINS_URL`                | *(unset)*                                     | Private Jenkins URL (`http://<cicd-server-private-ip>:8080`, required when `JENKINS_MOCK_MODE=false`)       |
 | `JENKINS_USER`               | *(unset)*                                     | Jenkins service account username (e.g., `backend-service`)                                                    |
-| `JENKINS_API_TOKEN`          | *(unset)*                                     | Jenkins API token provisioned out-of-band in `/etc/git-repo-analyzer/backend.env` (`0640`)                  |
+| `JENKINS_API_TOKEN`          | *(unset)*                                     | Jenkins API token (`11` + 32 lowercase hex), provisioned out-of-band only in `/etc/git-repo-analyzer/jenkins-api-token.env` (`root:gitrepo 0640`); never in `backend.env`, Hiera or Git |
 | `JENKINS_JOB_NAME`           | `git-repo-analyzer`                           | Parameterized Jenkins job name                                                                                  |
 | `JENKINS_REQUEST_TIMEOUT_MS` | `5000`                                        | Timeout per Jenkins REST HTTP request (ms)                                                                      |
 
@@ -428,12 +439,13 @@ npm --prefix frontend run dev
 | --------------------- | ----------- | -------------------------------------------------------------------------------------------- |
 | `VITE_API_BASE_URL` | *(empty)* | Keep empty so requests use relative `/api/...` routes via Vite proxy (dev) or NGINX (prod) |
 
-### 6. Jenkins Parameterized Execution
+### 6. Jenkins Pipelines
 
-When configured on EC2 3 (`cicd-server`), trigger the `git-repo-analyzer` pipeline job with:
-
-- **Parameter**: `REPO_URL` (e.g., `https://github.com/octocat/Hello-World.git`)
-- **Enforced Limits**:
+- **Deployment pipeline (root [`Jenkinsfile`](Jenkinsfile), job `git-repo-analyzer`)** — "Build with Parameters":
+  - `PUBLIC_ORIGIN` (required): current app-server public origin, e.g. `http://<app-server-public-ip>`; update it after every Terraform apply that changes the IP.
+  - `EXPECTED_COMMIT` (optional): commit SHA validated by GitHub Actions; the build fails if HEAD differs.
+  - `DEMO_INJECT_FAILURE`: `none` (default) or `verify` (controlled failure + verified rollback).
+- **Analyzer pipeline ([`Jenkinsfile.analyzer`](Jenkinsfile.analyzer), job `git-repo-analyzer-analysis`)** — parameter `REPO_URL` (e.g. `https://github.com/octocat/Hello-World.git`). The backend dispatches real analyses to this separate job (app-server Hiera: `jenkins_mock_mode: false`, `jenkins_url: http://cicd-server:8080`, `jenkins_user: backend-service`); the deployment job is never triggered by user submissions. The Jenkins API token is provisioned out-of-band in `/etc/git-repo-analyzer/jenkins-api-token.env` (runbook 7.5.6), never in Git or Hiera. Enforced limits:
   - Anchored HTTPS `github.com` regex check
   - Pre-clone workspace free-space gate: $\ge 5\text{ GB}$
   - Shallow clone (`--depth 500`, `--no-recurse-submodules`, `-c core.hooksPath=/dev/null`, 5-minute timeout) and $\le 2\text{ GB}$ post-clone size ceiling
@@ -516,12 +528,13 @@ scripts/stage_release.sh --recover --version 1.0.0 --tx-token <SESSION_TOKEN>
    - `ansible/scripts/sync_terraform_inventory.sh`: Atomically populates `ansible/inventory/hosts.ini` from Terraform outputs.
    - `ansible/scripts/verify_ssh_host_keys.sh`: Verifies EC2 host keys against EC2 serial console logs (`aws ec2 get-console-output`) into git-ignored `ansible/known_hosts` (`0600`).
    - `ansible/playbooks/site.yml`: Applies `common` (non-blocking POSIX `fcntl.lockf` APT wait, `/etc/hosts`, per-node swap), `puppet_server` (Puppet Server 8, `-Xms1g -Xmx1g`, CA init, `autosign = false`), `puppet_agent` (installed stopped/disabled), `docker` (EC2 3 Docker CE + log rotation), and `nginx` baseline (EC2 2).
-   - `ansible/playbooks/enroll-puppet-agents.yml`: 9-step controlled enrollment allowlisting `app-server` and `cicd-server` for individual CA signing (`puppetserver ca sign --certname ...`), supervised first catalog run (`--detailed-exitcodes`), and `puppet` daemon activation.
+   - `ansible/playbooks/enroll-puppet-agents.yml`: 9-step controlled enrollment allowlisting `app-server` and `cicd-server` for individual CA signing (`puppetserver ca sign --certname ...`), supervised first catalog run (`--detailed-exitcodes`), `puppet` daemon activation, and a final post-handover play (role `jenkins_ssh_trust`) that pins app-server's serial-console-verified host key for the Jenkins deployment pipeline (standalone re-runs: `ansible/playbooks/provision-jenkins-ssh-trust.yml`).
+   - `ansible/playbooks/deploy-puppet-code.yml`: Delivers `puppet/` (manifests, modules, Hiera) to `/etc/puppet/code/environments/production` on the Puppet Server; run it from a committed revision whenever Puppet code changes.
 3. **Puppet (`puppet/`)** — Day-2+ pull convergence (`runinterval = 30m` over mTLS TCP `8140`):
    - [`puppet/manifests/site.pp`](puppet/manifests/site.pp) classifies:
      - `puppet-server`: `common` $\rightarrow$ `nrpe::server`
      - `app-server`: `common` $\rightarrow$ `nrpe::client` $\rightarrow$ `nagios` $\rightarrow$ `application`
-     - `cicd-server`: `common` $\rightarrow$ `nrpe::server` $\rightarrow$ `jenkins`
+     - `cicd-server`: `common` $\rightarrow$ `nrpe::server` $\rightarrow$ `docker` $\rightarrow$ `jenkins`
    - `application` deploys Node.js 24 LTS, extracts/verifies staged releases (`release_manager.py`), manages `git-repo-analyzer-backend.service` (`gitrepo:gitrepo`) and `/etc/git-repo-analyzer/backend.env` (`0640`), replaces the NGINX baseline with the production SPA + `/api/` proxy + `503 MAINTENANCE` gate, and runs loopback release parity verification (`health_check.py`).
 
 ---
@@ -538,7 +551,14 @@ scripts/stage_release.sh --recover --version 1.0.0 --tx-token <SESSION_TOKEN>
 | `cicd/tests/test_docker_ci_workflow.sh`                              | **8/8 PASS**                     | **Local static/semantic check**: PyYAML inspection of `.github/workflows/docker-ci.yml` verifying triggers, `fetch-depth: 0`, validation-before-push ordering, and runtime-only `GROQ_API_KEY`                                         |
 | `npm --prefix backend test`                                          | **27/27 PASS**                   | **Local unit + loopback simulator**: Express endpoints, URL/SSRF guards, `FileAnalysisStore` recovery, `ArtifactIngestor`, and `LiveJenkinsClient` against a stateful loopback HTTP simulator                                          |
 | `npm --prefix frontend test`                                         | **14/14 PASS**                   | **Local unit/DOM (Vitest + jsdom)**: submission validation, adaptive polling, markdown rendering, and workflow states                                                                                                                        |
-| `ansible/tests/test_sync_inventory.sh` & `test_verify_ssh_keys.sh` | **5/5 PASS**, **8/8 PASS** | **Local fixture/mocked CLI**: inventory parsing and EC2 serial console fingerprint comparison logic                                                                                                                                          |
+| `ansible/tests/test_sync_inventory.sh` & `test_verify_ssh_keys.sh` | **5/5 PASS**, **7/8**                | **Local fixture/mocked CLI**: inventory parsing and EC2 serial console fingerprint comparison logic. `test_verify_ssh_keys.sh` Test 8 assumes *unprovisioned* Terraform state and fails while the fleet exists (environment-dependent, not a code defect) |
+| `cicd/tests/test_jenkinsfile_compile.sh`                             | **3/3 PASS**                     | **Local Groovy compile** of `Jenkinsfile` and `Jenkinsfile.analyzer` with the `groovy-all` bundled in `jenkins.war` |
+| `cicd/tests/test_request_puppet_convergence.sh`                      | **21/21 PASS**                   | **Fake SSH**: `sudo -n`, `--detailed-exitcodes` mapping, lock-contention retry bounds, remote timeout, no lockfile deletion/agent restart |
+| `cicd/tests/test_deploy_release.sh`                                  | **53/53 PASS**                   | **Fake SSH/agent + local HTTP**: release pin (incl. public-origin validation), pin-before-convergence ordering, identity verification, deterministic rollback |
+| `puppet/tests/test_release_pin_fact.sh`                              | **44/44 PASS**                   | **Real Puppet apply (sandbox)**: fact -> Hiera -> activation, fail-closed facts, checksum enforcement, rollback, live pre-C3 transition and build #10 reproduction |
+| `ansible/tests/test_jenkins_ssh_trust_role.sh`                       | **27/27 PASS**                   | **Real Ansible apply (local sandbox)**: pinned host-key provisioning, idempotency, drift correction, fail-safe refusals |
+| `puppet/tests/test_phase5b_application.sh` / `test_phase5b_release.sh` | **26/26**, **36/36 PASS**      | **Real Puppet + NGINX + Node 24 sandbox**: release lifecycle, maintenance gating, auto-revert, DATA_DIR persistence |
+| `puppet/tests/test_nagios_module.sh` / `test_nrpe_module.sh` / `test_phase5a_convergence.sh` | **26/26**, **20/20**, **8/8 PASS** | **Local catalog/template checks** for the monitoring configuration |
 | `puppet/tests/test_puppet_architecture.sh`                           | **15/15 PASS**                   | **Local Puppet parser/syntax**: node layout, Hiera bindings, and Ansible playbook syntax checks                                                                                                                                              |
 | `terraform -chdir=terraform fmt -check && validate`                  | **PASS**                         | **Local HCL syntax & module validation** (does not contact AWS or provision resources)                                                                                                                                                       |
 
@@ -550,8 +570,7 @@ scripts/stage_release.sh --recover --version 1.0.0 --tx-token <SESSION_TOKEN>
 
 - **Local Automated Coverage**: Packaging, backend API, frontend SPA, Puppet syntax/catalog compilation, Terraform validation, and container analyzer execution have been verified locally.
 - **Simulated SSH Tests**: `test_stage_release.sh` and `run_design_tests.sh` use a mocked `ssh` binary in local temporary directories; they verify engine state machines and failure-injection paths, not real TCP/SSH transport.
-- **Actual OpenSSH Validation**: Real OpenSSH daemon interaction, `ansible/known_hosts` enforcement, and mid-transfer network interruption over TCP port `22` have **not** yet been tested against live hosts.
-- **Real EC2 Deployment Validation**: End-to-end execution across the 3 AWS EC2 instances has **not** yet been performed.
+- **Live SSH and Deployment Validation**: Jenkins staged releases to app-server over SSH with strict host-key checking against the pinned `gra_known_hosts`, and the end-to-end deployment plus controlled rollback were executed on the live 3-EC2 fleet (see Deployment Status). Mid-transfer network interruption over real TCP has not been tested.
 
 ---
 
@@ -559,28 +578,31 @@ scripts/stage_release.sh --recover --version 1.0.0 --tx-token <SESSION_TOKEN>
 
 ### Current Verified State
 
-- **AWS Infrastructure (`ap-south-1`)**: Verified via read-only AWS CLI checks (`aws ec2 describe-instances --region ap-south-1` returned `[]`, 0 EC2 instances; `aws s3 ls s3://git-repo-analyzer-terraform-state-2026/ --recursive` confirmed the S3 state bucket exists and currently holds 0 objects because `terraform apply` has not been executed).
-- **Docker Hub Image (`adityaashok2274/git-repo-analyzer`)**: Docker Hub tags `1.0.47` and `latest` (`sha256:252ec8b627e5e2059d72cf15cc32f6c2a039f9d4ebcb54ea3b57aa93de1b1a43`) were pushed on `2026-11-27T08:59:56Z–08:59:58Z` following commit `f6b25dd` (which followed the `ai/metrics.js` fix in `639f822`), with no analyzer source changes on `integration/release-v67` since. Live Jenkins pulls and runs on EC2 3 remain pending AWS deployment.
+- **Live 3-EC2 fleet (`ap-south-1`)**: `puppet-server` (`t3.small`), `app-server` (`t3.micro`) and `cicd-server` (`t3.small`) are running with the security-group boundaries above. Puppet agents on app-server and cicd-server converge against the Puppet Server (CA-signed, `autosign = false`). Puppet code from commit `1a5e0ce` is deployed.
+- **End-to-end deployment demonstrated (2026-11-30)**: Jenkins build **#11** checked out `1a5e0ce` from GitHub, built and tested on Node 24, packaged and staged release `b11-1a5e0cea219a`, pinned it through the Facter fact, and Puppet activated it on the systemd backend. Public `/` returned HTTP 200, `/api/health` returned `UP` with `releaseId` `b11-1a5e0cea219a`, and the frontend `app-release-id` matched.
+- **Controlled failure and rollback demonstrated**: Jenkins build **#12** deployed `b12-1a5e0cea219a`, then failed deliberately (`DEMO_INJECT_FAILURE=verify`). The pipeline re-pinned and verified `b11-1a5e0cea219a`. Afterwards the public frontend and API served `b11-1a5e0cea219a` again, maintenance mode was inactive, and `release-state.json` recorded `currentKnownGood = b11-1a5e0cea219a`, `previousKnownGood = b12-1a5e0cea219a`.
+- **Docker Hub Image (`adityaashok2274/git-repo-analyzer`)**: Docker Hub tags `1.0.47` and `latest` (`sha256:252ec8b627e5e2059d72cf15cc32f6c2a039f9d4ebcb54ea3b57aa93de1b1a43`) were pushed on `2026-11-27T08:59:56Z–08:59:58Z` following commit `f6b25dd`; the Docker CI/CD workflow also passed for `1a5e0ce` (run #50).
 
-| Tier                               | Status                                                                                                                                                                                                                                                                                                                                                                                                                |
-| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Implemented**              | Analyzer CLI/Docker image, GitHub Actions CI, Express backend, React frontend, Terraform 3-EC2 configuration, Ansible bootstrap/enrollment roles, Puppet modules (`common`, `nrpe`, `nagios`, `jenkins`, `application`), release packager & transactional SSH stager                                                                                                                                        |
-| **Tested Locally**           | Backend (27/27), Frontend (14/14), Release Packaging (10/10), Mocked SSH Staging (22/22), Release Engine Fault Injection (106/106), CI Workflow Check (8/8), Terraform syntax validation, plus local Puppet/Ansible/Docker suites recorded in `project_docs/`                                                                                                                                                       |
-| **Configured, Not Deployed** | 3-EC2 AWS fleet (`t3.small`/`t3.micro`/`t3.small`), Puppet Server 8 & Agent mTLS enrollment, Jenkins controller on EC2 3, Nagios Core + NRPE fleet checks                                                                                                                                                                                                                                                       |
-| **Deployment Still Pending** | `terraform apply`, live EC2 SSH host-key verification, Ansible `site.yml` & `enroll-puppet-agents.yml`, real SSH release staging to EC2 2, out-of-band `/etc/nagios4/htpasswd.users` and `/etc/git-repo-analyzer/backend.env` provisioning, live `JENKINS_MOCK_MODE=false` cutover, empirical `>= 300 MB MemAvailable` telemetry validation on 2 GB `cicd-server`, and Nagios SSH-tunnel verification |
+| Tier | Status |
+| ---- | ------ |
+| **Deployed and verified live** | 3-EC2 fleet, Puppet Server + agents, Jenkins deployment pipeline (builds #11 success, #12 verified rollback), systemd backend + Puppet-activated frontend behind NGINX, public HTTP endpoint, release-pin fact, NRPE on puppet-server and cicd-server reachable from Nagios (`check_nrpe`) |
+| **Configured, live verification pending** | Nagios web UI over the SSH tunnel and the new app-server service checks after the last convergence; analyzer pipeline job (`Jenkinsfile.analyzer`) and `JENKINS_MOCK_MODE=false` cutover (the demo ran in mock mode); `>= 300 MB MemAvailable` telemetry acceptance; real-analysis cutover (Jenkins authorization restriction, `backend-service` token, analyzer job `git-repo-analyzer-analysis`, token file, Puppet convergence) |
 
 ### Known Limitations
 
 - **Controlled Release Maintenance Window**: Puppet release activation on EC2 2 uses a brief `503 MAINTENANCE` window (`maintenance.flag`) while swapping `/opt/git-repo-analyzer/current`, restarting the backend service, and verifying release ID parity on `127.0.0.1:8081` (zero-downtime blue/green is not claimed).
 - **Disk Exhaustion Residual Risk on EC2 3**: `Jenkinsfile` checks for 5 GB free space before cloning and deletes cloned repositories exceeding 2 GB, but does not impose a hard OS-level filesystem quota.
 - **Single-Node Monitoring Scope**: Nagios Core runs on EC2 2 (`app-server`); if EC2 2 goes down, the Nagios dashboard becomes unavailable alongside the web app.
+- **Nagios Web UI Fix Pending Live Rollout**: on the live app-server (as audited 2026-12-01), Ubuntu's `conf-enabled/nagios4-cgi.conf` grants access by source IP and overrides the vhost's `Require valid-user`, no CGI module is enabled (CGI programs are served as raw files, so status pages do not render), and `/etc/nagios4/htpasswd.users` has not been provisioned. Exposure is limited to `127.0.0.1:8080` (SSH tunnel only) and no monitoring data is served. The repository fix (Puppet `nagios::web`) takes effect after the htpasswd file is created and the Puppet code is delivered and converged.
+- **AGENTS.md §10 Checks Pending Live Rollout**: remote disk and memory checks (puppet-server, cicd-server), the app-server memory check and the Nagios self-check are implemented in the repository and become active after the Puppet code is delivered and converged.
+- **Leftover Docker Artefacts on app-server**: Ubuntu `docker.io`/`containerd` (active, enabled, about 87 MB RSS), a running but unused frontend container (`127.0.0.1:8082`, restart `unless-stopped`), a never-started backend container, an empty volume, 291 MB of images and about 70 MB of image tarballs in `/opt/git-repo-analyzer-deploy` remain from an earlier Docker-mode attempt. They are outside Puppet/Ansible ownership, unused by the systemd deployment (ADR 013), and removal requires operator approval.
 
 ---
 
 ## Security
 
 - **Runtime-Only `GROQ_API_KEY` & Secret-Free Images**: `Dockerfile` and `.github/workflows/docker-ci.yml` never pass build args or bake secrets into image layers. In EC2 Jenkins runs (`Jenkinsfile`), `GROQ_API_KEY` is omitted entirely, relying on the static Markdown fallback.
-- **Out-of-Band Secret Boundaries**: Puppet manifests, Hiera, and Git contain zero passwords or tokens. Backend Jenkins API tokens live exclusively in `/etc/git-repo-analyzer/backend.env` (`root:gitrepo`, `0640`), and Nagios HTTP Basic Auth hashes live in `/etc/nagios4/htpasswd.users` (`root:www-data`, `0640`, Puppet `replace => false`).
+- **Out-of-Band Secret Boundaries**: Puppet manifests, Hiera, and Git contain zero passwords or tokens. The backend Jenkins API token lives exclusively in `/etc/git-repo-analyzer/jenkins-api-token.env` (`root:gitrepo`, `0640`, Puppet manages metadata only with `replace => false`; Puppet-rendered `backend.env` never contains it), and Nagios HTTP Basic Auth hashes live in `/etc/nagios4/htpasswd.users` (`root:www-data`, `0640`, Puppet `replace => false`).
 - **SSH Host-Key Verification**: `ansible/scripts/verify_ssh_host_keys.sh` validates host keys against EC2 serial console fingerprints into `ansible/known_hosts` (`0600`), while `staging_tx.sh` and `ansible/ssh.cfg` enforce `BatchMode=yes` and `StrictHostKeyChecking=yes` with `~/.ssh/git-repo-analyzer.pem` (`0400`) stored outside the workspace.
 - **Checksum & Staged Stream Integrity**: `package_release.sh`, `stage_release.sh`, `staging_tx.sh`, and Puppet's `release_manager.py` enforce `sha256sum -c --strict`, exact remote byte-count checks (`head -c`), and Hiera `application::expected_sha256` verification.
 - **Transaction Directory Trust, Symlink & Hardlink Protections**:

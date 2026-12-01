@@ -437,7 +437,7 @@ flowchart TD
 - **Boundary B Live Execution Activities (Blocked Pending Explicit Boundary B Approval — Governed by Checkpoint 7.5 Runbook):**
   1. **Jenkins Controller Provisioning & Package Revalidation (EC2 3)**: Apply Puppet `jenkins` module on EC2 3; install OpenJDK 21 and Jenkins LTS (baseline 2.580.3, revalidating package version and Java compatibility at deploy time); verify `-Xms384m -Xmx512m`, single executor, `jenkins` in `docker` group, `0.0.0.0:8080` listener protected externally by AWS SG `cicd_analysis_sg`, and NRPE `check_jenkins.sh`.
   2. **Pipeline Job Creation (EC2 3)**: Configure parameterized pipeline job `git-repo-analyzer` from repository `Jenkinsfile` (`REPO_URL` parameter, zero `GROQ_API_KEY` injection, deterministic static fallback).
-  3. **Live Backend Integration & Credential Cutover (EC2 2)**: Generate `backend-service` Jenkins API token out-of-band; update `/etc/git-repo-analyzer/backend.env` out-of-band directly on `app-server` (`JENKINS_URL=http://<private-ip-3>:8080`, `JENKINS_USER=backend-service`, `JENKINS_API_TOKEN=<token>`, `JENKINS_MOCK_MODE=false`; `root:gitrepo`, `0640`; zero secrets in Puppet or Hiera); restart `git-repo-analyzer-backend`.
+  3. **Live Backend Integration & Credential Cutover (EC2 2)**: Generate the `backend-service` Jenkins API token out-of-band (after restricting Jenkins authorization) and provision it only in `/etc/git-repo-analyzer/jenkins-api-token.env` (`root:gitrepo`, `0640`); the non-secret settings (`jenkins_mock_mode: false`, `jenkins_url`, `jenkins_user`, `jenkins_job_name: git-repo-analyzer-analysis`) are Puppet-managed in node Hiera. Never hand-edit Puppet-managed `backend.env`. Procedure: section 7.5.6.
   4. **Live End-to-End Verification & EC2 3 Memory Acceptance**: Trigger `POST /api/analyses`, verify private-network dispatch, Docker analyzer execution, artifact archiving/ingestion, React UI rendering, and live EC2 3 `MemAvailable` sampling (`>= 300 MB`, zero OOM, zero sustained swap pressure).
 - **Completion Criteria:**
   - Boundary A checkpoints 7.1–7.5 implemented and verified locally.
@@ -773,7 +773,7 @@ Before executing `terraform apply` or provisioning live AWS resources under Boun
      - Determine operator public IPv4: `OPERATOR_IP=$(curl -s https://checkip.amazonaws.com)`.
      - Non-secret node configuration: Verify non-secret node parameters (such as `application::cors_origin: 'http://<application-public-ip>'`) are prepared for node Hiera (`puppet/hieradata/nodes/app-server.yaml`).
      - Strict Out-of-Band Secrets Mandate: **Secrets and credentials must never be stored in Puppet manifests, Hiera, Git, Docker image layers, or analyzer container environment variables.**
-     - All credentials (such as backend Jenkins API tokens in `/etc/git-repo-analyzer/backend.env` and Nagios web authentication in `/etc/nagios4/htpasswd.users`) are provisioned strictly out-of-band on target instances without exposing credential values in Puppet, Hiera, Git, command-line arguments, process lists, or logs.
+     - All credentials (such as the backend Jenkins API token in `/etc/git-repo-analyzer/jenkins-api-token.env` and Nagios web authentication in `/etc/nagios4/htpasswd.users`) are provisioned strictly out-of-band on target instances without exposing credential values in Puppet, Hiera, Git, command-line arguments, process lists, or logs.
 - **Approval Gate 1**: Explicit written operator authorization to proceed to AWS provisioning.
 
 ---
@@ -1007,6 +1007,11 @@ Before executing `terraform apply` or provisioning live AWS resources under Boun
 ### 7.5.6 — Stage 6: Jenkins Controller Hardening & Backend Integration
 
 - **Purpose**: Configure parameterized Jenkins job, generate service API token, and cut over Express backend from mock mode to live Jenkins dispatch.
+- **Prerequisite — Jenkins pipeline SSH host trust (ADR 013)**: after Puppet has installed Jenkins on `cicd-server`, pin app-server's verified host key for the deployment pipeline. This runs automatically as the final play of `enroll-puppet-agents.yml`; on an existing fleet run it standalone (idempotent, read-only cross-check against app-server):
+  ```bash
+  cd ansible && ansible-playbook playbooks/provision-jenkins-ssh-trust.yml
+  ```
+  Expected: `/var/lib/jenkins/.ssh/gra_known_hosts` (jenkins:jenkins 0600) pins `app-server` to the fingerprint printed by `verify_ssh_host_keys.sh`. Re-run after re-provisioning app-server and re-running `verify_ssh_host_keys.sh`.
 - **Procedure**:
   1. **Jenkins Controller Status Check**:
      - Verify service running on `cicd-server`:
@@ -1022,33 +1027,30 @@ Before executing `terraform apply` or provisioning live AWS resources under Boun
        ```
      - Access `http://localhost:8888` in local browser.
      - Log in with initial admin password (from `/var/lib/jenkins/secrets/initialAdminPassword`).
+     - **Prerequisite (security, ADR 013 follow-up):** the controller currently uses `FullControlOnceLoggedInAuthorizationStrategy`, under which *any* user token has full control. Restrict authorization first (e.g. project-based matrix authorization granting `backend-service` only Overall/Read, Job/Read, Job/Build, Job/Cancel and artifact read on `git-repo-analyzer-analysis`) before issuing its token.
      - Create service user account `backend-service` through Jenkins' internal credential-management mechanism.
      - Generate API token for `backend-service`.
      - **Security Mandates**:
        - Provision Jenkins API credentials strictly out-of-band through Jenkins' credential-management mechanism.
        - Never place credential values in Puppet manifests, Hiera, Git, or deployment scripts.
        - Never expose credential values in command-line arguments, shell history, process listings, or logs.
-  3. **Configure Parameterized Pipeline Job `git-repo-analyzer`**:
-     - Create new Pipeline job named `git-repo-analyzer`.
-     - Configure parameters: String Parameter `REPO_URL` (default: empty).
-     - Pipeline Definition: Pipeline script from SCM $\to$ Git $\to$ specify repository URL and branch `feat/terraform-infrastructure` (or load [`Jenkinsfile`](file:///home/aditya-2274/Git-repo-analyzer/Jenkinsfile) directly into Pipeline script block).
-     - Save job.
+  3. **Configure the Analyzer Pipeline Job `git-repo-analyzer-analysis`** (the deployment job `git-repo-analyzer`, root `Jenkinsfile`, stays unchanged):
+     - Create a new Pipeline job named `git-repo-analyzer-analysis`.
+     - Pipeline Definition: Pipeline script from SCM $\to$ Git `https://github.com/Aditya2274/Git-repo-analyzer.git`, branch `integration/release-v67`, script path `Jenkinsfile.analyzer`.
+     - Save the job and run it once manually (default `REPO_URL=https://github.com/octocat/Hello-World.git`) so Jenkins registers the `REPO_URL` parameter (required by the backend's `buildWithParameters` call) and pulls the analyzer image.
   4. **Backend Environment Cutover on `app-server`**:
-     - Provision the backend Jenkins API token out-of-band directly on `app-server` into `/etc/git-repo-analyzer/backend.env`.
-     - Required ownership: `root:gitrepo`.
-     - Required permissions: `0640` (root read/write, `gitrepo` group read-only, others no access).
-     - Puppet manages the file's existence, directory ownership, permissions, and non-secret metadata, but must not contain, retrieve, render, or distribute the secret token value.
-     - Inject the token value out-of-band (e.g. interactively via a restricted text editor or secure stdin prompt, avoiding exposing secrets in shell history or command-line arguments):
-       - Set `JENKINS_MOCK_MODE=false`.
-       - Set `JENKINS_URL=http://<cicd-server-private-ip>:8080`.
-       - Set `JENKINS_USER=backend-service`.
-       - Set `JENKINS_API_TOKEN=<token>` (stored securely in file; never placed in Puppet or Hiera).
-     - Verify permissions and restart backend service:
+     - Non-secret settings are Puppet-managed in `puppet/hieradata/nodes/app-server.yaml` (`application::jenkins_mock_mode: false`, `jenkins_url: 'http://cicd-server:8080'`, `jenkins_user: 'backend-service'`, `jenkins_job_name: 'git-repo-analyzer-analysis'`) and rendered into `/etc/git-repo-analyzer/backend.env`. Never edit `backend.env` by hand: Puppet owns its full content.
+     - The API token lives in a separate file, `/etc/git-repo-analyzer/jenkins-api-token.env` (one line `JENKINS_API_TOKEN=<token>`), loaded by the systemd unit as a second, optional `EnvironmentFile` after `backend.env`. Puppet enforces only `root:gitrepo 0640` on it (`replace => false`, no content) and never creates, renders, reads into the catalog, or overwrites it.
+     - Token format (verified from jenkins-core `ApiTokenStore`: `HASH_VERSION "11"` + 16 random bytes as lowercase hex, `TOKEN_LENGTH_V2 = 34`): exactly one line `JENKINS_API_TOKEN=11` followed by 32 lowercase hex characters; comments and blank lines are allowed, any other setting line is rejected. A `jenkins_api_token` value in Hiera or class parameters is rejected by Puppet; the token file is the only credential source.
+     - **Order matters:** provision the token file *before* the live-mode Puppet code is converged. Until a well-formed token is present, Puppet's `app_require_jenkins_token_file` preflight fails the run and does not (re)start the backend, so the running backend is never restarted into a crash loop.
+     - Provision the token without exposing it in shell history or process listings (the token is read from a silent prompt and written via stdin):
        ```bash
-       sudo chown root:gitrepo /etc/git-repo-analyzer/backend.env
-       sudo chmod 0640 /etc/git-repo-analyzer/backend.env
-       sudo systemctl restart git-repo-analyzer-backend
+       ssh -i ~/.ssh/git-repo-analyzer.pem -F ansible/ssh.cfg -t ubuntu@app-server \
+         'read -rsp "Jenkins API token for backend-service: " T; echo; \
+          printf "JENKINS_API_TOKEN=%s\n" "$T" | sudo install -o root -g gitrepo -m 0640 /dev/stdin /etc/git-repo-analyzer/jenkins-api-token.env; unset T'
        ```
+     - Then deliver the Puppet code (`ansible-playbook playbooks/deploy-puppet-code.yml`) and converge app-server; Puppet rewrites `backend.env` and the unit and restarts the backend through the release health gates.
+     - Token rotation: update the token file the same way, then `sudo systemctl restart git-repo-analyzer-backend` (Puppet cannot detect content changes it never reads).
   5. **Private Connectivity Test**:
      - Verify `app-server` can reach Jenkins over the private network without exposing secrets in command-line arguments:
        - Trigger `/api/health` and verify backend logs confirm connectivity to Jenkins over `http://cicd-server:8080`.
