@@ -88,7 +88,9 @@ function getFileLoc(filePath) {
         return loc;
     }
 
-    if (fs.existsSync(filePath)) {
+    // lstat (not stat): never follow tracked symlinks (e.g. links to directories) and only read regular files.
+    const stat = fs.existsSync(filePath) ? fs.lstatSync(filePath) : null;
+    if (stat && stat.isFile()) {
         const fileContent = fs.readFileSync(filePath, 'utf8');
         return fileContent.split(/\r?\n/).length - 1;
     }
