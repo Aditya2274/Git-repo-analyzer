@@ -34,3 +34,8 @@ questions.md
 # Python bytecode caches
 __pycache__/
 *.pyc
+
+# Local temporary and audit artifacts
+$tmp
+20261129-123918.tar.gz.sha256
+terraform/nrpe-security-audit.txt
