@@ -93,7 +93,7 @@ Verified against [`backend/src/config/env.ts`](file:///home/aditya-2274/Git-repo
 | `JENKINS_MOCK_MODE` | `true` | `false` | 1 / 3. Phase-gated toggle | Starts `true` in Phase 5B; flips to `false` only in Phase 7 after Jenkins controller setup |
 | `JENKINS_URL` | *(empty)* | `http://<cicd_server_private_ip>:8080` | 2 + 3. Terraform private IP + Jenkins port | Private network address only (`cicd_server_private_ip` or `http://cicd-server:8080` from `/etc/hosts`); optional when mockMode=`true` |
 | `JENKINS_USER` | *(empty)* | `backend-service` | 3. Jenkins configuration | Non-admin Jenkins service account created in Phase 7 |
-| `JENKINS_API_TOKEN` | *(empty)* | `<operator-provisioned-secret>` | 4. Secret requiring secure provisioning | Required when `JENKINS_MOCK_MODE=false`; supplied outside Git/Terraform outputs/ordinary inventory (`backend.env` `0640`) |
+| `JENKINS_API_TOKEN` | *(not set)* | `<operator-provisioned-secret>` | 4. Secret requiring secure provisioning | Required when `JENKINS_MOCK_MODE=false`; supplied only via the separate `/etc/git-repo-analyzer/jenkins-api-token.env` (`root:gitrepo 0640`, loaded as a second systemd `EnvironmentFile`), never in `backend.env`, Hiera, Git or Terraform outputs (IMPLEMENTATION_PLAN 7.5.6) |
 | `JENKINS_JOB_NAME` | `git-repo-analyzer` | `git-repo-analyzer` | 3. Jenkins configuration | Parameterized pipeline job accepting `REPO_URL` |
 
 ### 5.2 Additional Supported Backend Variables (`backend/src/config/env.ts`)

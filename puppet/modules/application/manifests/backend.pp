@@ -37,6 +37,7 @@ class application::backend (
   Variant[Sensitive[String], String]    $jenkins_api_token           = '',
   Pattern[/^[A-Za-z0-9._-]+$/]         $jenkins_job_name            = 'git-repo-analyzer',
   Integer[500, 60000]                   $jenkins_request_timeout_ms  = 5000,
+  Optional[String[1]]                   $jenkins_token_file          = undef,
 ) {
   if $node_env == 'production' and !$ssrf_check_dns {
     fail('application::backend requires SSRF_CHECK_DNS=true when NODE_ENV=production')
@@ -64,12 +65,23 @@ class application::backend (
     }
   }
 
+  # Out-of-band Jenkins API token (runbook 7.5.6): a separate EnvironmentFile that Puppet never
+  # creates, renders, reads or overwrites. Puppet manages only its ownership and mode.
+  $effective_jenkins_token_file = $jenkins_token_file ? {
+    undef   => "${env_dir}/jenkins-api-token.env",
+    default => $jenkins_token_file,
+  }
+  if $effective_jenkins_token_file =~ /[\r\n\0'"\s]/ {
+    fail('application::backend jenkins_token_file must not contain whitespace, quotes, CR/LF or NUL characters')
+  }
+
   [
     $data_base_dir,
     $data_dir,
     $env_dir,
     $env_file,
     $systemd_unit_path,
+    $effective_jenkins_token_file,
   ].each |$abs_path| {
     if $abs_path !~ /^\// {
       fail("application::backend path '${abs_path}' must be an absolute path")
@@ -102,13 +114,21 @@ class application::backend (
   }
 
   if !$jenkins_mock_mode {
-    if $jenkins_url == '' or $jenkins_user == '' or $raw_jenkins_api_token == '' {
-      fail('application::backend requires jenkins_url, jenkins_user, and jenkins_api_token when jenkins_mock_mode is false')
+    if $jenkins_url == '' or $jenkins_user == '' {
+      fail('application::backend requires jenkins_url and jenkins_user when jenkins_mock_mode is false (the API token is supplied out-of-band via jenkins_token_file)')
     }
     if $raw_jenkins_api_token =~ /(?i)(CHANGE_ME|PLACEHOLDER|DUMMY|TODO|your[-_]?(jenkins[-_]?)?token)/ {
       fail('application::backend rejected placeholder jenkins_api_token in live Jenkins mode')
     }
   }
+  # The Jenkins API token is supplied exclusively through the out-of-band token file. A token in
+  # Hiera/catalog parameters is never rendered or used and is rejected outright (any mode).
+  if $raw_jenkins_api_token != '' {
+    fail('application::backend jenkins_api_token must not be set in Hiera or class parameters; provision the token out-of-band in jenkins_token_file (runbook 7.5.6)')
+  }
+  # Live mode: the token file must hold a well-formed Jenkins API token before the backend may be
+  # (re)started (verified on the agent, never logged).
+  $require_token_file = !$jenkins_mock_mode
 
   $backend_active_link = "${base_dir}/backend"
 
@@ -185,6 +205,17 @@ class application::backend (
     require   => File[$env_dir],
   }
 
+  # Metadata only (no ensure/content/source): Puppet never creates or writes the secret, and
+  # 'replace => false' guarantees an operator-provisioned token is never overwritten.
+  file { $effective_jenkins_token_file:
+    owner     => $dir_root_owner,
+    group     => $dir_group,
+    mode      => '0640',
+    replace   => false,
+    show_diff => false,
+    require   => File[$env_dir],
+  }
+
   $systemd_unit_notify = $manage_service ? {
     true    => Exec['app_systemd_daemon_reload'],
     default => undef,
@@ -211,6 +242,21 @@ class application::backend (
         command => "/bin/sh -c 'echo \"Missing backend entrypoint at ${backend_active_link}/dist/server.js\" >&2; exit 1'",
         unless  => "/usr/bin/test -f '${backend_active_link}/dist/server.js'",
         path    => ['/usr/bin', '/bin', '/usr/sbin', '/sbin'],
+      }
+
+      if $require_token_file {
+        # Fail the run (and leave the running backend untouched) instead of restarting it into a
+        # crash loop when live Jenkins mode lacks a real API token. grep -q: the token is never printed.
+        exec { 'app_require_jenkins_token_file':
+          command => "/bin/sh -c 'echo \"Live Jenkins mode requires JENKINS_API_TOKEN=<token> in ${effective_jenkins_token_file} (provisioned out-of-band, see runbook 7.5.6)\" >&2; exit 1'",
+          # Jenkins (jenkins-core ApiTokenStore) issues API tokens as '11' + 32 lowercase hex chars
+          # (TOKEN_LENGTH_V2 = 34). Exactly one setting line is allowed (comments/blank lines ignored)
+          # so a later invalid assignment can never silently override a valid one.
+          unless  => "/bin/sh -c '[ \"$(/bin/grep -scvE \"^[[:space:]]*(#.*)?$\" ${effective_jenkins_token_file})\" = 1 ] && /bin/grep -qsE \"^JENKINS_API_TOKEN=11[0-9a-f]{32}$\" ${effective_jenkins_token_file}'",
+          path    => ['/usr/bin', '/bin', '/usr/sbin', '/sbin'],
+          require => File[$effective_jenkins_token_file],
+          before  => Service[$service_name],
+        }
       }
 
       if $deployment_mode == 'docker' {

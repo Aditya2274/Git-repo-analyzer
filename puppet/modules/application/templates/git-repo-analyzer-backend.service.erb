@@ -10,6 +10,8 @@ User=<%= @backend_user %>
 Group=<%= @backend_group %>
 WorkingDirectory=<%= @backend_active_link %>
 EnvironmentFile=<%= @env_file %>
+# Out-of-band Jenkins API token (optional '-'; loaded last so it overrides the empty value above).
+EnvironmentFile=-<%= @effective_jenkins_token_file %>
 ExecStart=<%= @node_bin %> <%= @backend_active_link %>/dist/server.js
 Restart=always
 RestartSec=5s

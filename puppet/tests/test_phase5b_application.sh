@@ -18,7 +18,7 @@ PUPPET_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 PROJECT_ROOT="$(cd "${PUPPET_DIR}/.." && pwd)"
 
 PASSED_COUNT=0
-TOTAL_COUNT=26
+TOTAL_COUNT=27
 
 echo "=============================================================================="
 echo "Running Test Suite: Phase 5B (Puppet Application Deployment & Rollback)"
@@ -235,7 +235,7 @@ with tempfile.TemporaryDirectory() as sandbox:
     ]:
         assert line in unit_txt, f"Missing systemd directive '{line}'"
 EOF
-echo "PASS (0750/0640 permissions, all 14 env vars, and systemd hardening verified)"
+echo "PASS (0750/0640 permissions, all 13 backend.env vars (no token), and systemd hardening verified)"
 PASSED_COUNT=$((PASSED_COUNT + 1))
 
 # ------------------------------------------------------------------------------
@@ -3139,6 +3139,120 @@ with RuntimeSandbox(retain_releases=3) as sb:
     assert gc2 == 200 and json.loads(gb2)["analysisId"] == aid, (gc2, gb2)
 EOF
 echo "PASS (DATA_DIR binary artifact SHA-256 & live API analysis record intact across rollout, failures & rollback)"
+PASSED_COUNT=$((PASSED_COUNT + 1))
+
+# ------------------------------------------------------------------------------
+# 27. Live Jenkins analyzer integration: out-of-band token file, preflight gate, unit override, Hiera
+# ------------------------------------------------------------------------------
+echo -n "[Test 27/${TOTAL_COUNT}] Live Jenkins integration: metadata-only token file, token preflight gate & EnvironmentFile override... "
+python3 - << 'EOF'
+import json, os, re, stat, subprocess, tempfile
+
+puppet_dir = os.environ['PUPPET_DIR']
+
+def apply(expr, *extra):
+    return subprocess.run(['puppet', 'apply', *extra, f'--modulepath={puppet_dir}/modules', '--certname', 'app-server', '-e', expr],
+                          capture_output=True, text=True)
+
+# (a) Fail-closed rules: live mode still needs URL + user; placeholder Hiera tokens and unsafe token paths rejected.
+for label, expr in [
+    ("live mode without jenkins_url", "class { 'application::backend': jenkins_mock_mode => false, jenkins_user => 'backend-service' }"),
+    ("live mode without jenkins_user", "class { 'application::backend': jenkins_mock_mode => false, jenkins_url => 'http://cicd-server:8080' }"),
+    ("placeholder Hiera token", "class { 'application::backend': jenkins_mock_mode => false, jenkins_url => 'http://cicd-server:8080', jenkins_user => 'backend-service', jenkins_api_token => 'your-jenkins-token' }"),
+    ("relative token file", "class { 'application::backend': jenkins_token_file => 'relative/token.env' }"),
+    ("whitespace in token file path", "class { 'application::backend': jenkins_token_file => '/etc/git repo/token.env' }"),
+    ("well-formed Hiera token in live mode (token must come only from the file)", "class { 'application::backend': jenkins_mock_mode => false, jenkins_url => 'http://cicd-server:8080', jenkins_user => 'backend-service', jenkins_api_token => '11" + "0123456789abcdef" * 2 + "' }"),
+    ("Hiera token in mock mode", "class { 'application::backend': jenkins_api_token => '11" + "0123456789abcdef" * 2 + "' }"),
+]:
+    r = apply(expr, '--noop')
+    assert r.returncode != 0, f"Expected fail-closed failure for {label}"
+
+# (b) Live mode with URL + user and NO Hiera token compiles; the catalog gates the service on the token file.
+cat_dir = tempfile.mkdtemp()
+manifest = os.path.join(cat_dir, 'm.pp')
+open(manifest, 'w').write("class { 'application::backend': release_active => true, cors_origin => 'http://127.0.0.1', "
+                          "jenkins_mock_mode => false, jenkins_url => 'http://cicd-server:8080', jenkins_user => 'backend-service' }\n")
+res = subprocess.run(['puppet', 'catalog', 'find', 'app-server', '--terminus=compiler', '--certname', 'app-server',
+                      f'--modulepath={puppet_dir}/modules', '--manifest', manifest, '--color=false', '--render-as=json'],
+                     capture_output=True, text=True)
+assert res.returncode == 0, f"live-mode catalog failed: {res.stderr[-600:]}"
+cat = json.loads(res.stdout[res.stdout.index('{'):])
+find = lambda t, title: next((r for r in cat['resources'] if r['type'] == t and r['title'] == title), None)
+tok = find('File', '/etc/git-repo-analyzer/jenkins-api-token.env')
+assert tok, 'token file metadata resource missing'
+p = tok['parameters']
+assert p.get('mode') == '0640' and p.get('owner') == 'root' and p.get('group') == 'gitrepo' and p.get('replace') is False
+assert not any(k in p for k in ('ensure', 'content', 'source')), f'Puppet must never create or write the token: {p}'
+gate = find('Exec', 'app_require_jenkins_token_file')
+assert gate, 'token preflight exec missing in live mode'
+assert 'Service[git-repo-analyzer-backend]' in str(gate['parameters'].get('before')), 'preflight must gate the backend service'
+unless = gate['parameters']['unless']
+env_tpl = find('File', '/etc/git-repo-analyzer/backend.env')['parameters']['content']
+assert 'JENKINS_MOCK_MODE=false' in env_tpl and 'JENKINS_URL=http://cicd-server:8080' in env_tpl
+assert 'JENKINS_API_TOKEN' not in env_tpl, 'backend.env must never carry a Jenkins API token (token file is the only source)'
+assert 'JENKINS_USER=backend-service' in env_tpl
+unit = find('File', '/etc/systemd/system/git-repo-analyzer-backend.service')['parameters']['content']
+envs = re.findall(r'^EnvironmentFile=(.*)$', unit, re.M)
+assert envs == ['/etc/git-repo-analyzer/backend.env', '-/etc/git-repo-analyzer/jenkins-api-token.env'], f'EnvironmentFile order wrong: {envs}'
+
+# (c) Mock mode (default) keeps working and has no token gate.
+open(manifest, 'w').write("class { 'application::backend': release_active => true, cors_origin => 'http://127.0.0.1' }\n")
+res = subprocess.run(['puppet', 'catalog', 'find', 'app-server', '--terminus=compiler', '--certname', 'app-server',
+                      f'--modulepath={puppet_dir}/modules', '--manifest', manifest, '--color=false', '--render-as=json'],
+                     capture_output=True, text=True)
+assert res.returncode == 0, res.stderr[-400:]
+mock_cat = json.loads(res.stdout[res.stdout.index('{'):])
+assert not any(r['type'] == 'Exec' and r['title'] == 'app_require_jenkins_token_file' for r in mock_cat['resources']), 'mock mode must not require a token'
+assert 'JENKINS_MOCK_MODE=true' in next(r for r in mock_cat['resources'] if r['type'] == 'File' and r['title'] == '/etc/git-repo-analyzer/backend.env')['parameters']['content']
+
+# (d) Execute the catalog's actual preflight command against token files (secret never printed).
+with tempfile.TemporaryDirectory() as sb:
+    tf = os.path.join(sb, 'jenkins-api-token.env')
+    cmd = unless.replace('/etc/git-repo-analyzer/jenkins-api-token.env', tf)
+    def gate_passes(content):
+        if content is None:
+            if os.path.exists(tf): os.remove(tf)
+        else:
+            open(tf, 'w').write(content)
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+        assert r.stdout == '' and r.stderr == '', 'preflight must not print token material'
+        return r.returncode == 0
+    assert not gate_passes(None), 'missing token file must block the service'
+    assert not gate_passes(''), 'empty token file must block the service'
+    assert not gate_passes('JENKINS_API_TOKEN=\n'), 'empty token must block the service'
+    assert not gate_passes('JENKINS_API_TOKEN=CHANGE_ME\n'), 'placeholder token must block the service'
+    assert not gate_passes('JENKINS_API_TOKEN=11abc\n'), 'truncated token must block the service'
+    valid = 'JENKINS_API_TOKEN=11' + '0123456789abcdef' * 2 + '\n'   # jenkins-core format: '11' + 32 lowercase hex
+    assert gate_passes(valid), 'well-formed Jenkins API token must pass'
+    assert gate_passes('# backend-service token, rotated 2026-12-01\n\n' + valid), 'comments and blank lines are allowed'
+    assert not gate_passes('JENKINS_API_TOKEN=' + '0123456789abcdef' * 2 + '\n'), 'legacy/unversioned 32-hex value is not a token Jenkins issues today'
+    assert not gate_passes('JENKINS_API_TOKEN=11' + 'ABCDEF0123456789' * 2 + '\n'), 'uppercase hex is not Jenkins format'
+    assert not gate_passes('JENKINS_API_TOKEN=11' + 'a' * 31 + '\n'), 'too short (33) must block'
+    assert not gate_passes('JENKINS_API_TOKEN=11' + 'a' * 33 + '\n'), 'too long (35) must block'
+    assert not gate_passes(valid + 'JENKINS_API_TOKEN=CHANGE_ME\n'), 'a later override line must block'
+    assert not gate_passes(valid + valid), 'duplicate assignments must block'
+    assert not gate_passes(valid + 'JENKINS_MOCK_MODE=true\n'), 'extra settings in the token file must block'
+
+# (e) Sandbox apply: Puppet fixes token-file permissions but never creates or rewrites it.
+with tempfile.TemporaryDirectory() as sb:
+    env_dir = os.path.join(sb, 'etc'); os.makedirs(env_dir)
+    expr = (f"class {{ 'application::backend': release_active => false, manage_users => false, manage_ownership => false, manage_service => false, "
+            f"base_dir => '{sb}/opt', data_base_dir => '{sb}/var', data_dir => '{sb}/var/data', env_dir => '{env_dir}', "
+            f"env_file => '{env_dir}/backend.env', systemd_unit_path => '{sb}/u.service', "
+            f"jenkins_mock_mode => false, jenkins_url => 'http://cicd-server:8080', jenkins_user => 'backend-service' }}")
+    r = apply(expr, '--detailed-exitcodes')
+    assert r.returncode in (0, 2), r.stderr[-400:]
+    tf = os.path.join(env_dir, 'jenkins-api-token.env')
+    assert not os.path.exists(tf), 'Puppet must not create the token file'
+    secret = 'JENKINS_API_TOKEN=11' + 'b' * 32 + '\n'   # synthetic test value, not a real credential
+    open(tf, 'w').write(secret); os.chmod(tf, 0o644)
+    r = apply(expr, '--detailed-exitcodes')
+    assert r.returncode in (0, 2), r.stderr[-400:]
+    assert open(tf).read() == secret, 'Puppet must never overwrite the operator-provisioned token'
+    assert stat.S_IMODE(os.stat(tf).st_mode) == 0o640, 'Puppet must enforce 0640 on the token file'
+    assert secret.strip().split('=')[1] not in (r.stdout + r.stderr), 'token must never appear in Puppet output'
+EOF
+echo "PASS (live mode needs URL+user, placeholder/unsafe inputs rejected, token file metadata-only & never written, preflight gates service, mock mode unchanged)"
 PASSED_COUNT=$((PASSED_COUNT + 1))
 
 echo "=============================================================================="

@@ -18,3 +18,13 @@ application::cors_origin: "%{facts.gra_public_origin}"
 # The C3 docker mode (backend_upstream_port 3001) is implemented but disabled (no Docker on EC2 2).
 application::deployment_mode: 'systemd'
 application::backend_port: 3000
+# Real repository analysis (live Jenkins). Non-secret settings only. The Jenkins API token is
+# provisioned out-of-band on app-server in /etc/git-repo-analyzer/jenkins-api-token.env
+# (JENKINS_API_TOKEN=<token>, root:gitrepo 0640); Puppet never creates, renders or overwrites it and
+# refuses to (re)start the backend in live mode until it exists (runbook 7.5.6).
+# The analyzer job is separate from the deployment job 'git-repo-analyzer' (root Jenkinsfile).
+# Mock mode remains the default in common.yaml for development and tests.
+application::jenkins_mock_mode: false
+application::jenkins_url: 'http://cicd-server:8080'
+application::jenkins_user: 'backend-service'
+application::jenkins_job_name: 'git-repo-analyzer-analysis'
