@@ -174,7 +174,7 @@ export function App({ api = apiClient, initialPollDelayMs }: AppProps): React.Re
         <div className="mx-auto flex max-w-6xl flex-col justify-between gap-3 px-4 py-4 sm:flex-row sm:items-center sm:px-6">
           <div>
             <h1 className="text-xl font-bold tracking-tight text-slate-900">
-              AI-Powered Git Repository Analyzer
+              Git Repository Analyzer
             </h1>
             <p className="text-xs text-slate-500">
               Automated Git Health Metrics, Activity Visualizations &amp; Architectural Report Dashboard
